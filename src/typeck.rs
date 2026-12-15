@@ -122,6 +122,12 @@ pub enum TypeError {
     TraitCallNoReceiver(Span),
     #[error("cannot infer type parameter {0:?}")]
     InferTypeParam(String, Span),
+    #[error("generic instantiation limit exceeded for function {name:?}: {detail}")]
+    GenericInstantiationLimit {
+        name: String,
+        detail: String,
+        span: Span,
+    },
     #[error("use of moved value {0:?}")]
     UseAfterMove(String, Span),
     #[error("cannot return a reference type (no lifetimes yet)")]
@@ -181,6 +187,7 @@ impl TypeError {
             | TypeError::UndefinedTrait(_, s)
             | TypeError::TraitCallNoReceiver(s)
             | TypeError::InferTypeParam(_, s)
+            | TypeError::GenericInstantiationLimit { span: s, .. }
             | TypeError::UseAfterMove(_, s)
             | TypeError::CannotReturnRef(s)
             | TypeError::MoveOutOfRef(s)
@@ -338,6 +345,28 @@ pub struct VariantInfo {
     pub enum_name: String,
     pub tag: u32,
     pub payload: Option<Type>,
+}
+
+/// Maximum nesting depth of a type argument accepted when instantiating a
+/// generic function. A primitive type has depth 1; each wrapper such as
+/// `Box`, `Rc`, `Weak`, `&`, `Vec`, or `Array` adds 1.
+const MAX_GENERIC_TYPE_DEPTH: usize = 16;
+
+/// Maximum number of monomorphized generic function instances created in a
+/// single type-check.
+const MAX_GENERIC_INSTANCES: usize = 128;
+
+/// Nesting depth of a type: 1 for primitives/named types, +1 per wrapper.
+fn type_depth(ty: &Type) -> usize {
+    match ty {
+        Type::Array { elem, .. }
+        | Type::Ref(elem)
+        | Type::Box(elem)
+        | Type::Vec { elem }
+        | Type::Rc(elem)
+        | Type::Weak(elem) => 1 + type_depth(elem),
+        _ => 1,
+    }
 }
 
 pub struct TypeCk {
@@ -1693,7 +1722,7 @@ impl TypeCk {
             type_args.push(ty);
         }
 
-        let mangled = self.instantiate_generic(&g, &type_args, &subst)?;
+        let mangled = self.instantiate_generic(&g, &type_args, &subst, call_span)?;
         let sig = self.fns[&mangled].clone();
         for (param_ty, (arg, at)) in sig
             .params
@@ -1712,6 +1741,7 @@ impl TypeCk {
         g: &GenericFunction,
         type_args: &[Type],
         subst: &HashMap<String, Type>,
+        call_span: Span,
     ) -> Result<String, TypeError> {
         for ty in type_args {
             if contains_unit(ty) {
@@ -1724,6 +1754,31 @@ impl TypeCk {
         let key = (g.name.clone(), type_args.to_vec());
         if let Some(mangled) = self.mono_cache.get(&key) {
             return Ok(mangled.clone());
+        }
+
+        // Reject new monomorphizations whose type arguments are too deeply
+        // nested before mangling or checking the body. This bounds recursive
+        // generics whose type arguments grow on each call.
+        for ty in type_args {
+            let depth = type_depth(ty);
+            if depth > MAX_GENERIC_TYPE_DEPTH {
+                return Err(TypeError::GenericInstantiationLimit {
+                    name: g.name.clone(),
+                    detail: format!(
+                        "type argument {ty} has nesting depth {depth}, exceeding maximum {MAX_GENERIC_TYPE_DEPTH}"
+                    ),
+                    span: call_span,
+                });
+            }
+        }
+        if self.mono_cache.len() >= MAX_GENERIC_INSTANCES {
+            return Err(TypeError::GenericInstantiationLimit {
+                name: g.name.clone(),
+                detail: format!(
+                    "too many monomorphized generic instances (maximum {MAX_GENERIC_INSTANCES})"
+                ),
+                span: call_span,
+            });
         }
 
         let mangled = mangle_mono(&g.name, type_args);
@@ -2329,6 +2384,108 @@ mod tests {
                 }
                 other => panic!("expected InvalidUnitPosition for {call}, got {other:?}"),
             }
+        }
+    }
+
+    fn boxed_i32(levels: usize) -> String {
+        let mut expr = String::from("0");
+        for _ in 0..levels {
+            expr = format!("(box {expr})");
+        }
+        expr
+    }
+
+    #[test]
+    fn growing_recursive_generic_is_rejected_by_depth_limit() {
+        let src = r#"
+(defn f [T] [x: T] -> i32 (f (box x)))
+(defn main [] -> i32 (f 0))
+"#;
+        let err = check_src(src).expect_err("growing recursive generic must be rejected");
+        match err {
+            TypeError::GenericInstantiationLimit { name, detail, .. } => {
+                assert_eq!(name, "f");
+                assert!(detail.contains("nesting depth"), "detail={detail:?}");
+            }
+            other => panic!("expected GenericInstantiationLimit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_type_recursive_generic_reuses_cached_instance() {
+        let src = r#"
+(defn f [T] [x: T] -> i32 (f x))
+(defn main [] -> i32 (f 0))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn normal_generic_call_still_passes() {
+        let src = r#"
+(defn id [T] [x: T] -> T x)
+(defn main [] -> i32 (id 1))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn generic_type_depth_boundary() {
+        let allowed = format!(
+            r#"
+(defn f [T] [x: T] -> i32 0)
+(defn main [] -> i32 (f {}))
+"#,
+            boxed_i32(MAX_GENERIC_TYPE_DEPTH - 1)
+        );
+        assert!(check_src(&allowed).is_ok(), "depth == MAX should be allowed");
+
+        let rejected = format!(
+            r#"
+(defn f [T] [x: T] -> i32 0)
+(defn main [] -> i32 (f {}))
+"#,
+            boxed_i32(MAX_GENERIC_TYPE_DEPTH)
+        );
+        let err = check_src(&rejected).expect_err("depth > MAX must be rejected");
+        match err {
+            TypeError::GenericInstantiationLimit { name, detail, .. } => {
+                assert_eq!(name, "f");
+                assert!(detail.contains("nesting depth"), "detail={detail:?}");
+            }
+            other => panic!("expected GenericInstantiationLimit, got {other:?}"),
+        }
+    }
+
+    fn many_instances_src(count: usize) -> String {
+        let mut src = String::from("(defn f [T] [x: T] -> i32 0)\n");
+        for i in 0..count {
+            src.push_str(&format!("(struct S{i} [v: i32])\n"));
+        }
+        src.push_str("(defn main [] -> i32 (do\n");
+        for i in 0..count {
+            src.push_str(&format!("  (f (S{i} 0))\n"));
+        }
+        src.push_str("  0))\n");
+        src
+    }
+
+    #[test]
+    fn generic_instance_count_boundary() {
+        let allowed = many_instances_src(MAX_GENERIC_INSTANCES);
+        assert!(
+            check_src(&allowed).is_ok(),
+            "instance count == MAX should be allowed"
+        );
+
+        let rejected = many_instances_src(MAX_GENERIC_INSTANCES + 1);
+        let err = check_src(&rejected).expect_err("instance count > MAX must be rejected");
+        match err {
+            TypeError::GenericInstantiationLimit { name, detail, .. } => {
+                assert_eq!(name, "f");
+                assert!(detail.contains("too many"), "detail={detail:?}");
+            }
+            other => panic!("expected GenericInstantiationLimit, got {other:?}"),
         }
     }
 
