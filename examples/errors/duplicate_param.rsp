@@ -1,0 +1,8 @@
+; Duplicate value parameter name.
+;;! error_at: 5:20
+;;! error_contains: duplicate parameter name
+
+(defn bad [x: i32, x: i32] -> i32
+  x)
+
+(defn main [] -> i32 0)

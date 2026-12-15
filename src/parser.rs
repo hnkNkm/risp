@@ -322,16 +322,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parameter list for trait/impl methods. First param may be bare `self`.
+    /// Parameter list for trait/impl methods. `self` may be bare; typeck
+    /// requires the first parameter to be the receiver and rejects duplicates.
     fn parse_method_params(&mut self) -> Result<Vec<Param>, ParseError> {
         self.eat(&Token::LBracket)?;
         let mut params = Vec::new();
-        let mut first = true;
         loop {
             if matches!(self.peek().map(|s| &s.tok), Some(Token::RBracket)) {
                 break;
             }
-            if first && self.peek_bare_self() {
+            if self.peek_bare_self() {
                 let name_tok = self.bump().unwrap();
                 let start = name_tok.span.start;
                 let end = name_tok.span.end;
@@ -344,7 +344,6 @@ impl<'a> Parser<'a> {
             } else {
                 params.push(self.parse_param()?);
             }
-            first = false;
             if matches!(self.peek().map(|s| &s.tok), Some(Token::Comma)) {
                 self.bump();
             }

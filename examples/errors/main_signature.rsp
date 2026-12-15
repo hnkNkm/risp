@@ -1,0 +1,7 @@
+; `main` must have signature [] -> i32.
+;;! error_at: 6:1
+;;! error_contains: main must have signature [] -> i32
+;;! error_contains: [x: i32] -> i32
+
+(defn main [x: i32] -> i32
+  0)

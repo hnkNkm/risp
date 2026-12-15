@@ -1,5 +1,6 @@
 //! Interactive REPL backed by LLVM JIT (`ExecutionEngine`).
 
+use crate::ast::{Program, TopLevel};
 use crate::codegen::Codegen;
 use crate::diagnostic::{Loc, render};
 use crate::macroexpand;
@@ -14,7 +15,7 @@ use inkwell::targets::{InitializationConfig, Target};
 use std::ffi::c_void;
 use std::io::{self, BufRead, Write};
 
-const REPL_MAIN: &str = "__risp_repl_main";
+const REPL_MAIN: &str = "repl-main";
 
 // External symbols referenced by JIT-compiled code. Their addresses are mapped
 // into the ExecutionEngine by `map_runtime_symbols`; referencing them here also
@@ -183,18 +184,54 @@ impl Session {
         ));
         let src = parts.join("\n");
         let mut prog = parser::parse(&src).map_err(|e| render_frontend("<repl>", &src, &e))?;
+        // Pick a fresh, non-reserved name for the synthetic wrapper so it can
+        // never collide with user definitions (and is not rejected as an
+        // internal `__`/`risp_` name by typeck).
+        let mut repl_main = REPL_MAIN.to_string();
+        let mut suffix = 0u64;
+        while user_defined_name_taken(&prog, &repl_main) {
+            suffix += 1;
+            repl_main = format!("{REPL_MAIN}-{suffix}");
+        }
+        if let Some(TopLevel::Function(f)) = prog.items.last_mut() {
+            f.name = repl_main.clone();
+        }
         resolve::prepare_repl(&mut prog).map_err(|e| plain(e))?;
         macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
             .map_err(|e| render_typeck("<repl>", &src, &e))?;
-        jit_call(&prog, &tyck, REPL_MAIN)?;
+        jit_call(&prog, &tyck, &repl_main)?;
         Ok(String::new())
     }
 }
 
+/// Whether `name` is claimed by a user top-level item (ignoring the synthetic
+/// wrapper appended as the last item of the REPL expression program).
+fn user_defined_name_taken(prog: &Program, name: &str) -> bool {
+    let Some((_, items)) = prog.items.split_last() else {
+        return false;
+    };
+    items.iter().any(|it| match it {
+        TopLevel::Function(f) => f.name == name,
+        TopLevel::GenericFunction(g) => g.name == name,
+        TopLevel::Const(c) => c.name == name,
+        TopLevel::Struct(s) => s.name == name,
+        TopLevel::Enum(e) => {
+            e.name == name || e.variants.iter().any(|v| v.name == name)
+        }
+        TopLevel::Extern(e) => e.name == name,
+        TopLevel::Trait(t) => {
+            t.name == name || t.methods.iter().any(|m| m.name == name)
+        }
+        TopLevel::Impl(ib) => ib.methods.iter().any(|m| m.name == name),
+        TopLevel::DefMacro(m) => m.name == name,
+        TopLevel::Module { .. } | TopLevel::Import { .. } => false,
+    })
+}
+
 /// JIT-compile `prog` and call `fn_name` (`[] -> i32`).
-fn jit_call(prog: &crate::ast::Program, tyck: &TypeCk, fn_name: &str) -> Result<i32, String> {
+fn jit_call(prog: &Program, tyck: &TypeCk, fn_name: &str) -> Result<i32, String> {
     Target::initialize_native(&InitializationConfig::default()).map_err(plain)?;
     let context = Context::create();
     let mut cg = Codegen::new(&context, "risp_repl");

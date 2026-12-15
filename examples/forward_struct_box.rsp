@@ -1,0 +1,16 @@
+; Forward-referenced structs behind Box (type declared later).
+;;! stdout: ok: forward-struct-box
+;;! exit: 0
+
+(struct Outer [inner: (Box Inner)])
+
+(struct Inner [value: i32])
+
+(defn read-inner [o: Outer] -> i32
+  (field (unbox (field o inner)) value))
+
+(defn main [] -> i32
+  (let [o: Outer (Outer (box (Inner 42)))]
+    (if (= (read-inner o) 42)
+      (do (println "ok: forward-struct-box") 0)
+      (do (println "FAIL: forward-struct-box") 1))))

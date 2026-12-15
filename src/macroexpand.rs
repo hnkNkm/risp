@@ -90,6 +90,9 @@ pub fn expand(prog: &mut Program) -> Result<(), MacroError> {
                 if builtins::is_builtin(&m.name) {
                     return Err(MacroError::BuiltinShadow(m.name, m.span));
                 }
+                if builtins::is_type_keyword(&m.name) || builtins::is_internal_name(&m.name) {
+                    return Err(MacroError::InvalidName(m.name, m.span));
+                }
                 if top_level_names.contains(&m.name) {
                     return Err(MacroError::InvalidName(m.name, m.span));
                 }
@@ -934,6 +937,15 @@ mod tests {
 
         let err = expand_src("(defmacro println [x] x)").unwrap_err();
         assert!(matches!(&err, MacroError::BuiltinShadow(name, _) if name == "println"));
+
+        let err = expand_src("(defmacro Box [x] x)").unwrap_err();
+        assert!(matches!(&err, MacroError::InvalidName(name, _) if name == "Box"));
+
+        let err = expand_src("(defmacro __risp_bad [x] x)").unwrap_err();
+        assert!(matches!(&err, MacroError::InvalidName(name, _) if name == "__risp_bad"));
+
+        let err = expand_src("(defmacro risp_hack [x] x)").unwrap_err();
+        assert!(matches!(&err, MacroError::InvalidName(name, _) if name == "risp_hack"));
 
         let err = expand_src("(defn foo [] -> i32 0) (defmacro foo [] 1)").unwrap_err();
         assert!(matches!(&err, MacroError::InvalidName(name, _) if name == "foo"));

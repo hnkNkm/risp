@@ -2319,6 +2319,11 @@ impl<'ctx> Codegen<'ctx> {
         args: &[Expr],
         ret_ty: &Type,
     ) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+        // Canonical call resolution order (mirrors TypeCk::check_call):
+        // builtin -> struct constructor -> enum variant constructor -> function.
+        // Reserved-name validation rejects user definitions that would shadow
+        // an earlier category; trait/generic calls arrive already rewritten to
+        // their mangled function names by typeck.
         if let Some(builtin) = builtins::lookup(callee) {
             return self.emit_builtin_call(callee, builtin, args, ret_ty);
         }
