@@ -1,0 +1,9 @@
+; Diagnostics count columns and carets in characters, not bytes.
+;;! error_at: 8:34
+;;! error_contains: undefined variable
+
+(defn main [] -> i32
+  (do
+    (println "日本語")
+    (println (str-concat "こんにちは" missing))
+    0))

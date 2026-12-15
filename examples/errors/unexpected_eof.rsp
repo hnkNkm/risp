@@ -1,0 +1,6 @@
+; Unexpected end of input reports a diagnostic at the end of the last line.
+;;! error_at: 6:9
+;;! error_contains: unexpected end of input
+
+(defn main [] -> i32
+  (+ 1 2

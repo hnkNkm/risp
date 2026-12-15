@@ -722,18 +722,23 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn emit_drop_fn_bodies(&self) -> Result<(), CodegenError> {
-        for (name, fv) in &self.drop_fns {
-            let entry = self.context.append_basic_block(*fv, "entry");
+        // HashMap iteration order is randomized per process; sort names so
+        // emitted IR is byte-identical across runs.
+        let mut names: Vec<String> = self.drop_fns.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let fv = self.drop_fns[&name];
+            let entry = self.context.append_basic_block(fv, "entry");
             // Re-enter via a temporary builder position; restore later.
             let saved = self.builder.get_insert_block();
             self.builder.position_at_end(entry);
             let arg = fv
                 .get_nth_param(0)
                 .ok_or_else(|| CodegenError::Internal("drop fn arg".into()))?;
-            if self.structs.contains_key(name) {
-                self.emit_drop_struct_fields(arg.into_struct_value(), name)?;
+            if self.structs.contains_key(&name) {
+                self.emit_drop_struct_fields(arg.into_struct_value(), &name)?;
             } else {
-                self.emit_drop_enum(arg.into_struct_value(), name)?;
+                self.emit_drop_enum(arg.into_struct_value(), &name)?;
             }
             self.builder
                 .build_return(None)

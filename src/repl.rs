@@ -73,8 +73,13 @@ pub fn run() -> Result<(), String> {
         let mut line = String::new();
         let n = stdin.lock().read_line(&mut line).map_err(plain)?;
         if n == 0 {
-            // EOF
+            // EOF with an unfinished expression must not be silently dropped.
             println!();
+            let unfinished = buf.trim();
+            if !unfinished.is_empty() && !is_trivia_only(unfinished) {
+                let err = FrontendError::Parse(parser::ParseError::UnexpectedEof);
+                return Err(render_frontend("<repl>", unfinished, &err));
+            }
             break;
         }
 
@@ -112,6 +117,10 @@ pub fn run() -> Result<(), String> {
         }
         if paren_balance(&buf) < 0 {
             eprintln!("error: unmatched closing parenthesis");
+            buf.clear();
+            continue;
+        }
+        if is_trivia_only(&buf) {
             buf.clear();
             continue;
         }
@@ -186,10 +195,35 @@ impl Session {
         // Ensure the fragment parses as an expression before wrapping.
         let _ = parser::parse_expr_src(input).map_err(|e| render_frontend("<repl>", input, &e))?;
 
+        // Validate a non-printing wrapper first so unit-returning and
+        // non-printable expressions are accepted and genuine errors surface.
+        let (plain_prog, plain_tyck, plain_main) = self.prepare_expr(input, false)?;
+
+        // Print the result when it is printable; otherwise run the validated
+        // non-printing wrapper for its side effects.
+        if let Ok((print_prog, print_tyck, print_main)) = self.prepare_expr(input, true) {
+            jit_call(&print_prog, &print_tyck, &print_main)?;
+        } else {
+            jit_call(&plain_prog, &plain_tyck, &plain_main)?;
+        }
+        Ok(String::new())
+    }
+
+    /// Build, resolve, macro-expand, and typecheck `input` wrapped in a
+    /// synthetic `[] -> i32` main function. With `print_result`, the expression
+    /// is passed to `println` so printable values are displayed.
+    fn prepare_expr(
+        &self,
+        input: &str,
+        print_result: bool,
+    ) -> Result<(Program, TypeCk, String), String> {
+        let body = if print_result {
+            format!("(do (println {input}) 0)")
+        } else {
+            format!("(do {input} 0)")
+        };
         let mut parts = self.defs.clone();
-        parts.push(format!(
-            "(defn {REPL_MAIN} [] -> i32 (do (println {input}) 0))"
-        ));
+        parts.push(format!("(defn {REPL_MAIN} [] -> i32 {body})"));
         let src = parts.join("\n");
         let mut prog = parser::parse(&src).map_err(|e| render_frontend("<repl>", &src, &e))?;
         // Pick a fresh, non-reserved name for the synthetic wrapper so it can
@@ -204,13 +238,12 @@ impl Session {
         if let Some(TopLevel::Function(f)) = prog.items.last_mut() {
             f.name = repl_main.clone();
         }
-        resolve::prepare_repl(&mut prog).map_err(|e| plain(e))?;
+        resolve::prepare_repl(&mut prog).map_err(plain)?;
         macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
             .map_err(|e| render_typeck("<repl>", &src, &e))?;
-        jit_call(&prog, &tyck, &repl_main)?;
-        Ok(String::new())
+        Ok((prog, tyck, repl_main))
     }
 }
 
@@ -314,7 +347,7 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
 }
 
 fn is_definition(src: &str) -> bool {
-    let t = src.trim_start();
+    let t = strip_leading_trivia(src);
     t.starts_with("(defn")
         || t.starts_with("(defmacro")
         || t.starts_with("(def ")
@@ -329,12 +362,54 @@ fn is_definition(src: &str) -> bool {
         || t.starts_with("(module")
 }
 
-/// Net open paren/bracket count. Ignores contents of string literals.
+/// Skip leading whitespace, blank lines, and `;` line comments.
+fn strip_leading_trivia(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix(';') {
+            match rest.find('\n') {
+                Some(i) => s = &rest[i + 1..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// True when `s` contains only whitespace and `;` line comments.
+fn is_trivia_only(s: &str) -> bool {
+    let mut in_comment = false;
+    for c in s.chars() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        match c {
+            ';' => in_comment = true,
+            c if c.is_whitespace() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Net open paren/bracket count. Ignores contents of string literals and
+/// `;` line comments.
 fn paren_balance(s: &str) -> i32 {
     let mut bal = 0i32;
     let mut in_str = false;
     let mut escape = false;
+    let mut in_comment = false;
     for c in s.chars() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_str {
             if escape {
                 escape = false;
@@ -348,6 +423,7 @@ fn paren_balance(s: &str) -> i32 {
             continue;
         }
         match c {
+            ';' => in_comment = true,
             '"' => in_str = true,
             '(' | '[' => bal += 1,
             ')' | ']' => bal -= 1,
@@ -364,10 +440,10 @@ fn plain<E: std::fmt::Display>(e: E) -> String {
 fn render_frontend(file: &str, src: &str, e: &FrontendError) -> String {
     match e {
         FrontendError::Lex(le) => render(file, src, Loc::point(le.byte()), &le.to_string()),
-        FrontendError::Parse(pe) => match pe.byte() {
-            Some(b) => render(file, src, Loc::point(b), &pe.to_string()),
-            None => format!("error: {pe}\n  --> {file}\n"),
-        },
+        FrontendError::Parse(pe) => {
+            let loc = pe.byte().map(Loc::point).unwrap_or_else(|| Loc::eof(src));
+            render(file, src, loc, &pe.to_string())
+        }
     }
 }
 
@@ -398,6 +474,32 @@ mod tests {
     }
 
     #[test]
+    fn paren_balance_ignores_line_comments() {
+        assert_eq!(paren_balance("; )\n(+ 1 2)"), 0);
+        assert_eq!(paren_balance("(+ 1 ; )\n  2)"), 0);
+        assert_eq!(paren_balance("; (\n"), 0);
+        assert_eq!(paren_balance("; )\n(+ 1"), 1);
+        assert_eq!(paren_balance("(\"; not a comment\") ; )"), 0);
+    }
+
+    #[test]
+    fn trivia_only_input_is_skipped() {
+        assert!(is_trivia_only(""));
+        assert!(is_trivia_only("  \n\t"));
+        assert!(is_trivia_only("; comment with )\n  ; another\n"));
+        assert!(!is_trivia_only("(+ 1 2)"));
+        assert!(!is_trivia_only("; comment\n(+ 1 2)"));
+        assert!(!is_trivia_only("\"text\""));
+    }
+
+    #[test]
+    fn definition_detection_skips_leading_comments() {
+        assert!(is_definition("; leading\n\n(defn f [] -> i32 0)"));
+        assert!(is_definition("  ; leading\n  (def x: i32 1)"));
+        assert!(!is_definition("; comment\n(+ 1 2)"));
+    }
+
+    #[test]
     fn session_defn_then_call() {
         let mut s = Session::new();
         assert_eq!(
@@ -413,5 +515,20 @@ mod tests {
     fn session_expr_only() {
         let mut s = Session::new();
         assert_eq!(s.eval("(+ 10 32)").unwrap(), "");
+    }
+
+    #[test]
+    fn session_unit_expression_succeeds() {
+        let mut s = Session::new();
+        // `(println "hi")` has type unit and must evaluate instead of failing
+        // to typecheck inside the result-printing wrapper.
+        assert_eq!(s.eval(r#"(println "hi")"#).unwrap(), "");
+    }
+
+    #[test]
+    fn session_non_printable_expression_succeeds() {
+        let mut s = Session::new();
+        assert_eq!(s.eval("(vec i32)").unwrap(), "");
+        assert_eq!(s.eval("(box 1)").unwrap(), "");
     }
 }
