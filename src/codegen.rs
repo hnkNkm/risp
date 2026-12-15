@@ -24,6 +24,15 @@ enum ValueUse {
     Place,
 }
 
+/// A local binding's entry alloca. `is_param` distinguishes parameter slots
+/// from shadowing `let` bindings even when they share a source-level name.
+#[derive(Clone)]
+struct LocalSlot<'ctx> {
+    ptr: PointerValue<'ctx>,
+    ty: Type,
+    is_param: bool,
+}
+
 fn is_move_type(ty: &Type) -> bool {
     matches!(ty, Type::Named(_) | Type::Box(_) | Type::Vec { .. })
 }
@@ -43,10 +52,12 @@ pub struct Codegen<'ctx> {
     fns: HashMap<String, FunctionValue<'ctx>>,
     fn_types: HashMap<String, (Vec<Type>, Type)>,
     consts: HashMap<String, (Type, BasicValueEnum<'ctx>)>,
-    /// per-function locals: name -> (alloca, type)
-    locals: HashMap<String, (PointerValue<'ctx>, Type)>,
+    /// per-function visible locals: name -> active slot
+    locals: HashMap<String, LocalSlot<'ctx>>,
+    /// All active bindings in scope order, including shadowed names.
+    local_stack: Vec<LocalSlot<'ctx>>,
     /// Parameter locals at function entry (for TCO reset).
-    param_locals: HashMap<String, (PointerValue<'ctx>, Type)>,
+    param_locals: HashMap<String, LocalSlot<'ctx>>,
     /// Ordered parameter names of the function being emitted.
     param_names: Vec<String>,
     /// Name of the function currently being emitted (for self-TCO).
@@ -77,6 +88,7 @@ impl<'ctx> Codegen<'ctx> {
             fn_types: HashMap::new(),
             consts: HashMap::new(),
             locals: HashMap::new(),
+            local_stack: Vec::new(),
             param_locals: HashMap::new(),
             param_names: Vec::new(),
             current_fn: None,
@@ -392,6 +404,7 @@ impl<'ctx> Codegen<'ctx> {
 
         // allocate parameters as locals
         self.locals.clear();
+        self.local_stack.clear();
         self.param_names.clear();
         for (i, p) in f.params.iter().enumerate() {
             let arg = fv
@@ -401,7 +414,13 @@ impl<'ctx> Codegen<'ctx> {
             self.builder
                 .build_store(alloca, arg)
                 .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-            self.locals.insert(p.name.clone(), (alloca, p.ty.clone()));
+            let slot = LocalSlot {
+                ptr: alloca,
+                ty: p.ty.clone(),
+                is_param: true,
+            };
+            self.locals.insert(p.name.clone(), slot.clone());
+            self.local_stack.push(slot);
             self.param_names.push(p.name.clone());
         }
         self.param_locals = self.locals.clone();
@@ -448,27 +467,39 @@ impl<'ctx> Codegen<'ctx> {
                     .build_conditional_branch(cv, then_bb, else_bb)
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
+                // Tail branches are emitted with independent local scopes; a
+                // TCO or let inside one branch must not leak into the other.
+                let saved_locals = self.locals.clone();
+                let saved_stack = self.local_stack.clone();
+
                 self.builder.position_at_end(then_bb);
                 self.emit_tail(then_branch, ret_ty)?;
+                self.locals = saved_locals.clone();
+                self.local_stack = saved_stack.clone();
+
                 self.builder.position_at_end(else_bb);
                 self.emit_tail(else_branch, ret_ty)?;
+                self.locals = saved_locals;
+                self.local_stack = saved_stack;
                 Ok(())
             }
             ExprKind::Let { bindings, body } => {
-                let mut prev: Vec<(String, Option<(PointerValue<'ctx>, Type)>)> = Vec::new();
                 let fv = self
                     .builder
                     .get_insert_block()
                     .unwrap()
                     .get_parent()
                     .unwrap();
+                let saved_locals = self.locals.clone();
+                let saved_stack = self.local_stack.clone();
                 for b in bindings {
-                    prev.push(self.bind_local(fv, b)?);
+                    self.bind_local(fv, b)?;
                 }
                 self.emit_tail(body, ret_ty)?;
-                // Body always terminates; restore is only for map hygiene if we
-                // ever resume — keep param_locals authoritative for TCO.
-                let _ = prev;
+                // The body terminates (return or self-TCO) and drops active
+                // locals itself; restore compile-time scope for sibling paths.
+                self.locals = saved_locals;
+                self.local_stack = saved_stack;
                 Ok(())
             }
             ExprKind::Do(exprs) => {
@@ -543,21 +574,25 @@ impl<'ctx> Codegen<'ctx> {
             values.push(v);
         }
         // Release non-parameter owned locals before overwriting params / looping.
-        for (name, (ptr, ty)) in self.locals.clone() {
-            if self.needs_drop(&ty) && !self.param_locals.contains_key(&name) {
-                let bt = self.llvm_basic(&ty);
-                let old = self
-                    .builder
-                    .build_load(bt, ptr, "tco.drop")
-                    .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                self.emit_drop(old, &ty)?;
+        // Identify parameter slots by entry alloca, not source name, so a `let`
+        // shadowing a parameter is dropped. Zero each dropped slot because the
+        // same entry alloca is reused on the next loop iteration.
+        for slot in self.local_stack.clone() {
+            if slot.is_param || !self.needs_drop(&slot.ty) {
+                continue;
             }
+            self.drop_local_and_zero(&slot, "tco.drop")?;
         }
         for (name, v) in self.param_names.iter().zip(values) {
-            let (ptr, ty) = self.param_locals[name].clone();
-            self.store_owned(ptr, v, &ty)?;
+            let slot = self.param_locals[name].clone();
+            self.store_owned(slot.ptr, v, &slot.ty)?;
         }
         self.locals = self.param_locals.clone();
+        self.local_stack = self
+            .param_names
+            .iter()
+            .map(|name| self.param_locals[name].clone())
+            .collect();
         let loop_bb = self
             .loop_header
             .ok_or_else(|| CodegenError::Internal("TCO without loop header".into()))?;
@@ -1096,16 +1131,37 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Release all locals that need drop (function exit).
+    /// Drop an owned local slot and zero it so later re-entry is a no-op.
+    fn drop_local_and_zero(
+        &self,
+        slot: &LocalSlot<'ctx>,
+        label: &str,
+    ) -> Result<(), CodegenError> {
+        if !self.needs_drop(&slot.ty) {
+            return Ok(());
+        }
+        let bt = self.llvm_basic(&slot.ty);
+        let v = self
+            .builder
+            .build_load(bt, slot.ptr, label)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.emit_drop(v, &slot.ty)?;
+        self.builder
+            .build_store(slot.ptr, self.zero_owned(&slot.ty))
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Release all active locals that need drop (function exit).
     fn release_drop_locals(&self) -> Result<(), CodegenError> {
-        for (ptr, ty) in self.locals.values() {
-            if self.needs_drop(ty) {
-                let bt = self.llvm_basic(ty);
+        for slot in self.local_stack.iter().rev() {
+            if self.needs_drop(&slot.ty) {
+                let bt = self.llvm_basic(&slot.ty);
                 let v = self
                     .builder
-                    .build_load(bt, *ptr, "drop.local")
+                    .build_load(bt, slot.ptr, "drop.local")
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                self.emit_drop(v, ty)?;
+                self.emit_drop(v, &slot.ty)?;
             }
         }
         Ok(())
@@ -1168,17 +1224,17 @@ impl<'ctx> Codegen<'ctx> {
                 _ => Ok(Some(self.emit_lit(l, &ty))),
             },
             ExprKind::Var(name) => {
-                if let Some((ptr, vty)) = self.locals.get(name).cloned() {
+                if let Some(slot) = self.locals.get(name).cloned() {
                     // Array locals store the alloca address itself (no load).
-                    if matches!(vty, Type::Array { .. }) {
-                        Ok(Some(ptr.into()))
-                    } else if self.needs_drop(&vty) || is_move_type(&vty) {
-                        Ok(Some(self.load_owned(ptr, &vty, mode)?))
+                    if matches!(slot.ty, Type::Array { .. }) {
+                        Ok(Some(slot.ptr.into()))
+                    } else if self.needs_drop(&slot.ty) || is_move_type(&slot.ty) {
+                        Ok(Some(self.load_owned(slot.ptr, &slot.ty, mode)?))
                     } else {
-                        let bt = self.llvm_basic(&vty);
+                        let bt = self.llvm_basic(&slot.ty);
                         let v = self
                             .builder
-                            .build_load(bt, ptr, name)
+                            .build_load(bt, slot.ptr, name)
                             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
                         Ok(Some(v))
                     }
@@ -1256,21 +1312,27 @@ impl<'ctx> Codegen<'ctx> {
                 Ok(Some(phi.as_basic_value()))
             }
             ExprKind::Let { bindings, body } => {
-                // save shadowed
-                let mut prev: Vec<(String, Option<(PointerValue<'ctx>, Type)>)> = Vec::new();
                 let fv = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let stack_len = self.local_stack.len();
+                let mut prev: Vec<(String, Option<LocalSlot<'ctx>>)> = Vec::new();
                 for b in bindings {
-                    prev.push(self.bind_local(fv, b)?);
+                    let old = self.locals.get(&b.name).cloned();
+                    self.bind_local(fv, b)?;
+                    prev.push((b.name.clone(), old));
                 }
+                let bound = self.local_stack[stack_len..].to_vec();
                 let result = self.emit_expr(body)?;
                 // Drop this scope's owned bindings when the body did not exit via break.
                 if !self.block_terminated() {
-                    self.release_let_drop_bindings(bindings)?;
+                    for slot in bound.iter().rev() {
+                        self.drop_local_and_zero(slot, "letscope.drop")?;
+                    }
                 }
-                for (name, p) in prev.into_iter().rev() {
-                    match p {
-                        Some(x) => {
-                            self.locals.insert(name, x);
+                self.local_stack.truncate(stack_len);
+                for (name, old) in prev.into_iter().rev() {
+                    match old {
+                        Some(slot) => {
+                            self.locals.insert(name, slot);
                         }
                         None => {
                             self.locals.remove(&name);
@@ -1313,17 +1375,23 @@ impl<'ctx> Codegen<'ctx> {
                 let v = self
                     .emit_expr(value)?
                     .ok_or_else(|| CodegenError::Internal("set! value".into()))?;
-                let (ptr, vty) = self
+                let slot = self
                     .locals
                     .get(name)
                     .cloned()
                     .ok_or_else(|| CodegenError::Internal(format!("set! unresolved {name}")))?;
-                if matches!(vty, Type::Array { .. }) {
+                if matches!(slot.ty, Type::Array { .. }) {
                     // Rebind the local to a new array pointer (no element-wise copy).
-                    self.locals
-                        .insert(name.clone(), (v.into_pointer_value(), vty));
+                    self.locals.insert(
+                        name.clone(),
+                        LocalSlot {
+                            ptr: v.into_pointer_value(),
+                            ty: slot.ty,
+                            is_param: slot.is_param,
+                        },
+                    );
                 } else {
-                    self.store_owned(ptr, v, &vty)?;
+                    self.store_owned(slot.ptr, v, &slot.ty)?;
                 }
                 Ok(None)
             }
@@ -1584,12 +1652,12 @@ impl<'ctx> Codegen<'ctx> {
                 "borrow requires a local variable place".into(),
             ));
         };
-        let (ptr, _) = self
+        let slot = self
             .locals
             .get(name)
             .cloned()
             .ok_or_else(|| CodegenError::Internal(format!("borrow unresolved {name}")))?;
-        Ok(Some(ptr.into()))
+        Ok(Some(slot.ptr.into()))
     }
 
     fn emit_field(&mut self, base: &Expr, field: &str) -> Result<BasicValueEnum<'ctx>, CodegenError> {
@@ -1624,7 +1692,7 @@ impl<'ctx> Codegen<'ctx> {
             Some(
                 self.locals
                     .get(name)
-                    .map(|(p, _)| *p)
+                    .map(|slot| slot.ptr)
                     .ok_or_else(|| CodegenError::Internal(format!("field unresolved {name}")))?,
             )
         } else {
@@ -1876,8 +1944,13 @@ impl<'ctx> Codegen<'ctx> {
         for (arm, bb) in arms.iter().zip(arm_bbs.into_iter()) {
             self.builder.position_at_end(bb);
             let info = self.variants[&arm.variant].clone();
+            let stack_len = self.local_stack.len();
+            let prev = arm
+                .binding
+                .as_ref()
+                .map(|bname| (bname.clone(), self.locals.get(bname).cloned()));
             let mut payload_taken = false;
-            let prev = if let (Some(pty), Some(bname)) = (&info.payload, &arm.binding) {
+            let binding_slot = if let (Some(pty), Some(bname)) = (&info.payload, &arm.binding) {
                 let mut unpacked = self.unpack_payload(payload, pty)?;
                 if is_move_type(pty) {
                     // Move payload into the binding; do not drop it with the scrutinee.
@@ -1889,7 +1962,14 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder
                     .build_store(alloca, unpacked)
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                self.locals.insert(bname.clone(), (alloca, pty.clone()))
+                let slot = LocalSlot {
+                    ptr: alloca,
+                    ty: pty.clone(),
+                    is_param: false,
+                };
+                self.locals.insert(bname.clone(), slot.clone());
+                self.local_stack.push(slot.clone());
+                Some(slot)
             } else {
                 None
             };
@@ -1906,19 +1986,9 @@ impl<'ctx> Codegen<'ctx> {
             let body_v = self.emit_expr(&arm.body)?;
 
             // Drop match binding before leaving the arm.
-            if let (Some(pty), Some(bname)) = (&info.payload, &arm.binding) {
-                if self.needs_drop(pty) && !self.block_terminated() {
-                    if let Some((ptr, _)) = self.locals.get(bname).cloned() {
-                        let bt = self.llvm_basic(pty);
-                        let bv = self
-                            .builder
-                            .build_load(bt, ptr, "match.drop.bind")
-                            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                        self.emit_drop(bv, pty)?;
-                        self.builder
-                            .build_store(ptr, self.zero_owned(pty))
-                            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                    }
+            if let Some(slot) = &binding_slot {
+                if !self.block_terminated() {
+                    self.drop_local_and_zero(slot, "match.drop.bind")?;
                 }
             }
 
@@ -1930,13 +2000,14 @@ impl<'ctx> Codegen<'ctx> {
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?;
             }
 
-            if let Some(bname) = &arm.binding {
-                match prev {
-                    Some(x) => {
-                        self.locals.insert(bname.clone(), x);
+            self.local_stack.truncate(stack_len);
+            if let Some((bname, old)) = prev {
+                match old {
+                    Some(slot) => {
+                        self.locals.insert(bname, slot);
                     }
                     None => {
-                        self.locals.remove(bname);
+                        self.locals.remove(&bname);
                     }
                 }
             }
@@ -1967,34 +2038,12 @@ impl<'ctx> Codegen<'ctx> {
         Ok(Some(phi.as_basic_value()))
     }
 
-    fn release_let_drop_bindings(&self, bindings: &[Binding]) -> Result<(), CodegenError> {
-        for b in bindings.iter().rev() {
-            if !self.needs_drop(&b.ty) {
-                continue;
-            }
-            let Some((ptr, _)) = self.locals.get(&b.name).cloned() else {
-                continue;
-            };
-            let bt = self.llvm_basic(&b.ty);
-            let v = self
-                .builder
-                .build_load(bt, ptr, "letscope.drop")
-                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-            self.emit_drop(v, &b.ty)?;
-            // Zero the slot so a later function-exit drop is a no-op.
-            self.builder
-                .build_store(ptr, self.zero_owned(&b.ty))
-                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-        }
-        Ok(())
-    }
-
     /// Bind a `let` local. Arrays keep the pointer from the initializer (no copy).
     fn bind_local(
         &mut self,
         fv: FunctionValue<'ctx>,
         b: &Binding,
-    ) -> Result<(String, Option<(PointerValue<'ctx>, Type)>), CodegenError> {
+    ) -> Result<(), CodegenError> {
         let v = self
             .emit_expr(&b.value)?
             .ok_or_else(|| CodegenError::Internal("let value".into()))?;
@@ -2005,10 +2054,14 @@ impl<'ctx> Codegen<'ctx> {
             self.store_owned(alloca, v, &b.ty)?;
             alloca
         };
-        Ok((
-            b.name.clone(),
-            self.locals.insert(b.name.clone(), (ptr, b.ty.clone())),
-        ))
+        let slot = LocalSlot {
+            ptr,
+            ty: b.ty.clone(),
+            is_param: false,
+        };
+        self.locals.insert(b.name.clone(), slot.clone());
+        self.local_stack.push(slot);
+        Ok(())
     }
 
     fn emit_array_lit(
