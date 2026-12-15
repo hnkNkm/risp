@@ -14,6 +14,9 @@ LLVM 18 が必須。Nix flake 同梱: `nix develop`（または `direnv allow`�
 cargo build
 cargo test                        # unit + e2e 全部
 cargo test --test examples        # e2e のみ（examples/*.rsp をビルド・実行・検証）
+cargo test --test repl            # piped REPL 統合テスト
+cargo test --test runtime_checks  # 配列境界・演算・キャストの実行時検査
+cargo test --test determinism     # risp emit-llvm の決定性テスト
 cargo test examples_match_expectations       # 単一テスト（名前指定）
 cargo test error_examples_match_diagnostics  # エラー診断 e2e のみ
 
@@ -41,23 +44,27 @@ lint / format: `cargo clippy` / `cargo fmt`。
 | Lexer | `src/lexer.rs` | 手書き。`math/add` のような修飾名は1トークン |
 | Parser | `src/parser.rs` | 手書き再帰下降。トップレベルは `parse_toplevel`、特殊形式は `parse_expr` で分岐 |
 | AST | `src/ast.rs` | `Type` / `ExprKind` / `TopLevel`。関数呼び出し・builtin・struct/enum 構築はすべて `Call` に集約。`Expr.ty` に型検査結果が入る |
+| Builtins | `src/builtins.rs` | 組み込み呼び出し形式の単一情報源（`Arity` / `Operands` / `Lowering`）。typeck / codegen / macroexpand が共有。`SPECIAL_FORMS` もここで定義 |
 | Resolve | `src/resolve.rs` | `(import name)` で同ディレクトリの `name.rsp` を読み込み、`name/` 接頭辞でマージ |
-| MacroExpand | `src/macroexpand.rs` | 型検査前に非衛生的な置換で展開 |
-| TypeCk | `src/typeck.rs` | 型検査 + 所有権/借用検査。builtin の分岐は `check_call` |
-| Codegen | `src/codegen.rs` | 最大のファイル。IR 生成 + drop/retain + TCO |
-| ランタイム | `runtime/risp_rt.{c,h}` | `risp_str_*` / `risp_rc_*` / `risp_vec_i32_*` / `risp_box_*`。build.rs が cc でビルドしリンク |
-| 診断 | `src/diagnostic.rs` | 行・列・キャレット表示 |
-| REPL | `src/repl.rs` | inkwell の JIT |
+| MacroExpand | `src/macroexpand.rs` | 型検査前に展開。引数を先に展開し、テンプレート導入の `let`/`match` 束縛を gensym で衛生化（自由識別子は呼び出し側解決）。重複引数・名前衝突・arity・`set!` 対象・展開深さを検証 |
+| TypeCk | `src/typeck.rs` | 型検査 + 所有権/借用検査 + 予約名/unit値位置/重複引数/前方参照/main シグネチャ/単相化上限の検証。builtin の分岐は `check_call` |
+| Codegen | `src/codegen.rs` | 最大のファイル。IR 生成 + drop/retain + TCO。HashMap 走査に依存する IR 生成順（drop 関数本体など）はソートして決定的にする |
+| ランタイム | `runtime/risp_rt.{c,h}` | `risp_str_*` / `risp_rc_*` / `risp_vec_i32_*` / `risp_box_*` / 配列境界・算術失敗・飽和キャスト。build.rs が cc でビルドしリンク |
+| 診断 | `src/diagnostic.rs` | UTF-8 文字数ベースの行・列・キャレット表示（複数行スパンは先頭行末尾で clamp、EOF は最終行末尾） |
+| REPL | `src/repl.rs` | inkwell の JIT。定義蓄積・コメント考慮の複数行処理・非表示ラッパーで検証後、表示可能なら `println` ラッパーを実行（不可なら非表示ラッパーで副作用実行） |
 
 ### メモリ管理（typeck と codegen をまたぐ）
 
 - Copy 型: 数値 / bool / Array / str / Rc / Weak / unit（str/Rc/Weak は使用時 retain）。ムーブ型: `Named`(struct/enum) / `Box` / `Vec` — typeck の `is_move_type` と `Local.moved` フラグで検査
 - codegen 側の機構: `needs_drop` / `emit_drop` / `emit_retain` / `store_owned` / `load_owned`（Move=take で alloca を zero、Place=観測のみ）。再帰 enum は `emit_drop_fn_bodies` が名前付き drop 関数を生成してコンパイル時再帰を回避
-- `Ref`(&T) は関数から返せず、ADT フィールド/グローバルにも置けない（延命禁止の制限付き保証）
+- `(Ref T)`（表示は `&T`、パーサ構文は `(Ref T)` のみ）は関数から返せず、ADT フィールド/グローバルにも置けない（延命禁止の制限付き保証）
+- 型・名前検証: 予約名（builtin / special form / 型キーワード / `__`・`risp_` 接頭辞）は定義・trait/impl メソッド名で拒否。`unit` は値位置（引数・`let` 束縛・ADT フィールド/ペイロード・ラッパー内側・ジェネリクス型引数・trait impl 対象）で拒否し、戻り値/式結果は可。引数・フィールド・variant の重複を拒否し、struct/enum の前方参照は宣言先行登録の 2 パスで解決。`main` は `[] -> i32` 必須で実際のシグネチャを診断に含める
+- ジェネリクス単相化は型引数のネスト深さ 16・インスタンス数 128 が上限。キャッシュキー `(name, type_args)` と `mangle_mono` は決定的
+- `str` は `=`/`!=` の内容比較のみ（`risp_str_eq`）、順序比較は拒否、`\0` エスケープは字句エラー（実行時 NUL 終端のため）。配列アクセスは境界検査、整数の `/`・`mod` はゼロ除算と `INT_MIN / -1` を実行時 abort、float→int キャストは飽和（NaN→0、範囲外 clamp）
 
 ### 新機能の配線順
 
-lexer（新トークンがあれば）→ parser → ast → typeck（ムーブ型なら `is_move_type` も）→ codegen（ヒープ所有なら drop/retain も）→ 必要なら runtime/risp_rt.c → e2e フィクスチャ追加。既存の手書きスタイルに合わせる。
+lexer（新トークンがあれば）→ parser → ast → typeck（ムーブ型なら `is_move_type` も）→ codegen（ヒープ所有なら drop/retain も）→ 必要なら runtime/risp_rt.c → e2e フィクスチャ追加。組み込み呼び出しの追加・変更は `src/builtins.rs` の表（`Arity` / `Operands` / `Lowering`）を更新し、typeck / codegen の対応分岐と runtime / REPL マッピングを揃える。既存の手書きスタイルに合わせる。
 
 ## テスト規約
 
@@ -73,7 +80,9 @@ e2e は `examples/*.rsp`（正常系、1機能1ファイル）と `examples/erro
 ;;! error_contains: undefined variable
 ```
 
-`tests/examples.rs` がこれらを走らせる。lexer / parser / macroexpand には inline unit test もある。
+`tests/examples.rs` がこれらを走らせる。`;;! stdout:` を宣言した例は行数・順序も含めて完全一致、`exit:` / `error_at:` の不正ヘッダは失敗になる。一時ディレクトリはテストごとに一意で終了時に削除する。
+
+インライン unit test は lexer / parser / resolve / macroexpand / builtins / typeck / diagnostic / repl にある。統合テストは `tests/examples.rs`（e2e）、`tests/repl.rs`（piped REPL）、`tests/runtime_checks.rs`（実行時 aborts/安全性）、`tests/determinism.rs`（`risp emit-llvm` のバイト一致）。codegen の HashMap 走査順が IR に出る箇所はソートなどの決定的順序を保つ。
 
 ## Git / PR 規約
 

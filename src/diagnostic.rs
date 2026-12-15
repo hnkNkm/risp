@@ -20,11 +20,33 @@ impl Loc {
     pub fn from_span(s: Span) -> Self {
         Self { start: s.start, end: s.end.max(s.start + 1) }
     }
+    /// Location at the end of `src`, with the caret on the last source line.
+    /// Used for `UnexpectedEof`, which has no byte offset.
+    pub fn eof(src: &str) -> Self {
+        let end = src.trim_end_matches(['\n', '\r']).len();
+        Self::point(end)
+    }
 }
 
-/// Convert a byte offset into (line_idx_1based, col_idx_1based, line_text).
-fn locate(src: &str, byte: usize) -> (usize, usize, &str) {
-    let byte = byte.min(src.len());
+fn floor_char_boundary(src: &str, byte: usize) -> usize {
+    let mut b = byte.min(src.len());
+    while !src.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
+struct Located<'a> {
+    line: usize,
+    col: usize,
+    line_end: usize,
+    line_text: &'a str,
+}
+
+/// Convert a byte offset into char-based (line_idx_1based, col_idx_1based)
+/// plus the line text and end byte offset.
+fn locate(src: &str, byte: usize) -> Located<'_> {
+    let byte = floor_char_boundary(src, byte);
     let mut line_start = 0;
     let mut line_no = 1;
     for (i, b) in src.bytes().enumerate() {
@@ -40,22 +62,39 @@ fn locate(src: &str, byte: usize) -> (usize, usize, &str) {
         .find('\n')
         .map(|p| line_start + p)
         .unwrap_or(src.len());
-    let col = byte.saturating_sub(line_start) + 1;
-    (line_no, col, &src[line_start..line_end])
+    let line_text = &src[line_start..line_end];
+    // Columns count characters, not bytes, so UTF-8 source before the error
+    // does not shift the reported column or caret.
+    let col = src[line_start..byte].chars().count() + 1;
+    Located {
+        line: line_no,
+        col,
+        line_end,
+        line_text,
+    }
 }
 
 /// Render a diagnostic to a String. `file` is shown in the header, `src`
 /// is the full source text for line lookup.
 pub fn render(file: &str, src: &str, loc: Loc, message: &str) -> String {
-    let (line, col, line_text) = locate(src, loc.start);
+    let start = floor_char_boundary(src, loc.start);
+    let Located {
+        line,
+        col,
+        line_end,
+        line_text,
+    } = locate(src, start);
     let gutter_w = line.to_string().len();
     let pad = " ".repeat(gutter_w);
 
-    // Caret length: span width on the first line, clamped sanely.
-    let span_len = loc.end.saturating_sub(loc.start).max(1);
-    // Column is 1-based, byte-indexed. Multibyte chars would need width
-    // accounting; for now assume ASCII source (which Risp's grammar enforces
-    // outside string literals).
+    // Caret width: span width in chars, clamped to the end of the first line
+    // so multiline spans do not emit an oversized caret.
+    let clamped_end = floor_char_boundary(src, loc.end.min(line_end).max(start));
+    let span_len = if clamped_end > start {
+        src[start..clamped_end].chars().count().max(1)
+    } else {
+        1
+    };
     let caret_off = col.saturating_sub(1);
     let caret = format!("{}{}", " ".repeat(caret_off), "^".repeat(span_len));
 
@@ -97,5 +136,56 @@ mod tests {
         let loc = Loc { start: 4, end: 7 };
         let out = render("x", src, loc, "bad");
         assert!(out.contains("^^^"), "{out}");
+    }
+
+    fn caret_part(out: &str) -> &str {
+        out.lines()
+            .last()
+            .and_then(|line| line.split_once("| "))
+            .map(|(_, caret)| caret)
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn utf8_prefix_uses_char_columns_and_caret() {
+        let src = r#"(defn main [] -> i32 (println "こんにちは" missing))"#;
+        let off = src.find("missing").unwrap();
+        let expected_col = src[..off].chars().count() + 1;
+        assert!(
+            expected_col < off + 1,
+            "byte-based columns would differ on this source"
+        );
+
+        let out = render("t.rsp", src, Loc::point(off), "undefined variable \"missing\"");
+        assert!(out.contains(&format!("t.rsp:1:{expected_col}")), "{out}");
+        assert_eq!(
+            caret_part(&out),
+            format!("{}^", " ".repeat(expected_col - 1)),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn multiline_span_caret_clamps_to_first_line() {
+        let src = "abc def\nghi jkl\n";
+        let start = src.find("def").unwrap();
+        let end = src.find("jkl").unwrap() + 3;
+        let out = render("x", src, Loc { start, end }, "bad");
+        assert!(out.contains("x:1:5"), "{out}");
+        assert_eq!(caret_part(&out), "    ^^^", "{out}");
+        assert!(!out.contains("^^^^"), "{out}");
+    }
+
+    #[test]
+    fn eof_caret_sits_at_end_of_last_line() {
+        let src = "line one\nline two\n";
+        let out = render("x", src, Loc::eof(src), "unexpected end of input");
+        assert!(out.contains("x:2:9"), "{out}");
+        assert_eq!(caret_part(&out), "        ^", "{out}");
+
+        let no_newline = "abc";
+        let out = render("x", no_newline, Loc::eof(no_newline), "unexpected end of input");
+        assert!(out.contains("x:1:4"), "{out}");
+        assert_eq!(caret_part(&out), "   ^", "{out}");
     }
 }

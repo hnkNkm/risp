@@ -31,6 +31,120 @@ fn repl_piped_session() {
 }
 
 #[test]
+fn repl_comments_with_parens_and_trivia_only() {
+    let bin = env!("CARGO_BIN_EXE_risp");
+    let mut child = Command::new(bin)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn risp repl");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "; a comment with an unmatched ) paren").unwrap();
+        writeln!(stdin, "; another comment with (").unwrap();
+        writeln!(stdin, "   ").unwrap();
+        writeln!(stdin, "(+ 1 ; trailing comment )").unwrap();
+        writeln!(stdin, "   2)").unwrap();
+        writeln!(stdin, ":quit").unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.ends_with('3')),
+        "missing result 3 in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_prints_printable_and_accepts_unit_or_non_printable() {
+    let bin = env!("CARGO_BIN_EXE_risp");
+    let mut child = Command::new(bin)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn risp repl");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, r#"(println "hi")"#).unwrap();
+        writeln!(stdin, r#"(vec i32)"#).unwrap();
+        writeln!(stdin, "(+ 20 22)").unwrap();
+        writeln!(stdin, ":quit").unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("error"),
+        "unexpected error output:\n{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.ends_with("hi")),
+        "missing side-effect output in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("42"),
+        "printable expression result missing in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_eof_with_unfinished_buffer_reports_error() {
+    let bin = env!("CARGO_BIN_EXE_risp");
+    let mut child = Command::new(bin)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn risp repl");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "(+ 1 2").unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "unfinished input should fail; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr
+    );
+    assert!(
+        stderr.contains("unexpected end of input"),
+        "stderr missing EOF error:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("<repl>:1:7"),
+        "stderr missing EOF position:\n{stderr}"
+    );
+}
+
+#[test]
 fn repl_piped_runtime_ops() {
     let bin = env!("CARGO_BIN_EXE_risp");
     let mut child = Command::new(bin)

@@ -11,7 +11,7 @@ Rustの型システムを持つLispライクなプログラミング言語。LLV
 - S式構文を採用したLisp系言語
 - Rust由来の静的型システム（i32 / i64 / f32 / f64 / bool / str など）
 - LLVMバックエンドによるネイティブコード生成
-- 構文マクロ（`defmacro`、非衛生的な置換）と struct / enum / trait/impl / ジェネリクス単相化は MVP 済み
+- 構文マクロ（`defmacro`。導入する `let`/`match` 束縛は衛生的、テンプレート内の自由識別子は呼び出し側解決）と struct / enum / trait/impl / ジェネリクス単相化は MVP 済み
 
 ## 現状（Phase 1: MVP 完了）
 
@@ -46,18 +46,28 @@ ok: f64 cmp
 | `(Vec T)` | 一意所有の動的配列。MVP は要素 `i32` のみ。`(vec i32)` / `vpush!` / `vget` / `vlen` |
 | `(Rc T)` | 共有所有。`(rc e)` / `(rc-clone e)` / `(rc-is-null e)`。ロード時 retain |
 | `(Weak T)` | 弱参照。`(downgrade rc)` / `(upgrade w)`（死んでいれば null Rc） |
-| `(Ref T)` / `&T` | 共有借用。LLVM 上は `T` へのポインタ。`(borrow x)`（ローカル変数）で生成。関数引数可 |
+| `(Ref T)`（表示は `&T`） | 共有借用。パーサが受け付けるのは `(Ref T)` のみで、`&T` は表示専用。LLVM 上は `T` へのポインタ。`(borrow x)`（ローカル変数）で生成。関数引数可 |
 
 ### メモリ管理
 
 - 数値・`bool`・固定長配列・`str` / `(Rc T)` / `(Weak T)`（共有）・`unit` は **Copy**（使用してもムーブしない。`str`/`Rc`/`Weak` は retain）
 - `struct` / `enum`（`Named`）、`(Box T)`、`(Vec T)` は **ムーブ**（消費時に alloca を zero し、スコープ終端 drop と二重解放しない）
 - `(set! x v)` は旧値を drop して再束縛（ムーブ済みフラグもクリア）
-- `(borrow x)` で共有借用 `&T`（ムーブしない）。`(field e f)` はローカル/`&T` を GEP。関数引数に `&T` 可
-- **関数から `Ref` は返せない**。`Ref` を ADT フィールド／グローバルには置けない → 「呼び出しを超えて参照を延命できない」を制限付きで保証
+- `(borrow x)` で共有借用 `(Ref T)`（表示は `&T`、ムーブしない）。`(field e f)` はローカル/`(Ref T)` を GEP。関数引数に `(Ref T)` 可
+- **関数から `(Ref T)` は返せない**。`(Ref T)` を ADT フィールド／グローバルには置けない → 「呼び出しを超えて参照を延命できない」を制限付きで保証
 - **`str`**（`risp_str_*`）と **`(Rc T)`**（`risp_rc_*`）は参照カウント。payload drop は strong==0 時に codegen が `emit_drop`
+- **`str` の比較**は `=` / `!=` による内容比較（`risp_str_eq`）のみ。`<` などの順序比較は拒否される。実行時に NUL 終端されるため `\0` エスケープは不可
 - **`(Box T)`** / **`(Vec i32)`** は一意ヒープ。再帰 enum（`(Cons (Box List))`）は Named 向け drop 関数でコンパイル時再帰を回避
 - codegen: `needs_drop` / `emit_drop` / `emit_retain` / `store_owned` / `load_owned`（Move=take / Place=観測）
+
+### 型・名前検証と実行時チェック
+
+- 予約名（組み込み・特殊形式・型キーワード・`__`/`risp_` 接頭辞）は定義名・trait/impl メソッド名に使えない
+- `unit` は値の位置（関数引数、`let` 束縛、ADT フィールド/ペイロード、ラッパーの内側、ジェネリクス型引数、trait impl 対象）で拒否される。戻り値・式の結果としては使用可
+- 引数・フィールド・variant の重複名を拒否。struct/enum の型宣言は先に登録されるため、許可されたラッパー経由で後方宣言の型を参照できる（前方参照）
+- `main` は `[] -> i32` 必須。違反時は実際のシグネチャを含む診断を出す
+- ジェネリクスの単相化は型引数のネスト深さ 16 とインスタンス数 128 を上限とし、キャッシュキーとマングリングは決定的
+- 実行時チェック: 配列 `aget` / `aset!` は境界検査で違反時に abort、整数の `/` / `mod` はゼロ除算と `INT_MIN / -1` オーバーフローで abort、float→int キャストは飽和（NaN は 0、範囲外は clamp、それ以外は切り捨て）
 
 ### 構文
 
@@ -142,7 +152,8 @@ ok: f64 cmp
   (println (show x)))
 (print-show (id 1))
 
-;; 構文マクロ（型検査前に展開。仮引数名をテンプレート内の Var に素朴置換）
+;; 構文マクロ（型検査前に展開。テンプレートが導入する let/match 束縛は gensym で衛生化。
+;; 自由識別子は呼び出し側で解決。仮引数は展開済み引数へ置換される）
 (defmacro when [cond body]
   (if cond body (do)))
 (when true (println "ok"))
@@ -177,7 +188,7 @@ ok: f64 cmp
 
 - 行コメント: `;` から行末まで
 - 数値リテラル: `42`, `42i64`, `3.14`, `3.14f32`
-- 文字列リテラル: `"hello"`（エスケープ: `\n` `\t` `\\` `\"`）
+- 文字列リテラル: `"hello"`（エスケープ: `\n` `\t` `\r` `\\` `\"`。実行時 NUL 終端のため `\0` は不可）
 - 真偽値: `true`, `false`
 - 識別子: 英字 / `_` / 演算子文字で開始。継続に `/` を含める（修飾名 `math/add` は1トークン）
 - 記号: `( ) [ ] : , ->`
@@ -206,14 +217,16 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | Box | `(box e)` / `(unbox e)`（一意ヒープ。`(Box T)`） |
 | Vec | `(vec i32)` / `vpush!` / `vget` / `vlen`（MVP: 要素 `i32` のみ。ムーブ型） |
 | Rc / Weak | `(rc e)` / `rc-clone` / `downgrade` / `upgrade` / `rc-is-null` |
-| 所有権 | `(borrow x)` → `&T`（関数引数可・戻り値不可）。ムーブ後の再利用は型エラー |
+| 所有権 | `(borrow x)` → `(Ref T)`（表示は `&T`。関数引数可・戻り値不可）。ムーブ後の再利用は型エラー |
 | trait | `(trait Name (method [self ...] -> T)*)` / `(impl Name for T ...)`（静的ディスパッチ。先頭引数は bare `self` 可） |
 | ジェネリクス | `(defn f [T] [x: T] -> T ...)` / `(defn f [T: Trait] [x: T] -> ...)`（呼び出し時に単相化。struct/enum は未対応） |
-| マクロ | `(defmacro name [params] template)`（型検査前に Call をテンプレートへ置換。非衛生的） |
+| マクロ | `(defmacro name [params] template)`（型検査前に展開。テンプレート導入の `let`/`match` 束縛は衛生化、自由識別子は呼び出し側解決。重複引数・名前衝突・arity・再帰展開深さを検証） |
 | モジュール | `(module name)` / `(import name)`（同ディレクトリの `name.rsp` を読込。定義は `name/` 接頭辞。REPL では import 不可） |
 | FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換） |
 | 文字列 | `str-concat` / `str-len`（`str` は Rc） |
 | I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`） |
+
+`str` の比較は `=` / `!=` のみ内容比較できる。`<` などの順序比較は拒否される。
 
 ### 評価戦略
 
@@ -235,6 +248,8 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
   → object file
   → 実行可能バイナリ (cc でリンク)
 ```
+
+`src/builtins.rs` は組み込み呼び出し形式（`+` や `println` など）の単一情報源で、名前・arity・operand 種別・LLVM lowering を定義する。typeck / codegen / macroexpand が同じ表を参照し、特殊形式は `SPECIAL_FORMS` に列挙して parser/AST で処理する。
 
 ## CLI
 
@@ -266,13 +281,14 @@ risp> (add 1 2)
 risp> :quit
 ```
 
-- `defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` はセッションに蓄積される（`:clear` で破棄、`:defs` で一覧）
-- それ以外の式は JIT 評価して `println` する
-- 括弧が閉じるまで複数行入力可
+- `defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` はセッションに蓄積される（`:clear` で破棄、`:defs` で一覧）。先頭の空行・行コメントは無視して定義を判定する
+- それ以外の式は JIT 評価する。まず非表示ラッパー `(defn ... (do <expr> 0))` で型検査し、`println` 可能な値なら結果を表示する。unit や非表示型（集約・`Vec`/`Box` など）は副作用のみ実行して結果を表示しない
+- 括弧が閉じるまで複数行入力可。文字列リテラルと `;` 行コメントを無視して括弧を数え、コメント/空白だけの入力は評価しない
+- EOF 時に未完了の式が残っていればエラーとして報告する（黙って破棄しない）
 
 ## エラー表示
 
-字句・構文・型エラーは、ソースの行・列とキャレットで表示される:
+字句・構文・型エラーは、ソースの行・列とキャレットで表示される。行・列は UTF-8 の文字数基準で、複数行スパンのキャレットは先頭行の末尾までに収まる。EOF エラーは最終行の末尾位置に表示される:
 
 ```
 error: undefined variable "missing"
@@ -285,8 +301,11 @@ error: undefined variable "missing"
 ## テスト
 
 ```sh
-cargo test                  # unit + e2e
-cargo test --test examples  # e2e のみ（examples/*.rsp をビルド・実行・出力検証）
+cargo test                           # unit + 全統合テスト
+cargo test --test examples           # e2e のみ（examples/*.rsp をビルド・実行・出力検証）
+cargo test --test repl               # piped REPL の統合テスト
+cargo test --test runtime_checks     # 配列境界・演算・キャストの実行時検査
+cargo test --test determinism        # risp emit-llvm の決定性
 ```
 
 e2e テストは各 `examples/*.rsp` 先頭の `;;!` ヘッダで期待値を宣言する:
@@ -296,12 +315,16 @@ e2e テストは各 `examples/*.rsp` 先頭の `;;!` ヘッダで期待値を宣
 ;;! exit: 0
 ```
 
+`;;! stdout:` を宣言した例は、出力行の順序と行数が完全一致する必要がある。不正な `exit:` / `error_at:` ヘッダはテスト失敗になる。e2e の一時ディレクトリはテストごとに一意な名前で作成し、終了時に削除する（並列実行可能）。
+
 エラー診断は `examples/errors/*.rsp` で確認できる（コンパイルが失敗し、指定の行・列に診断が出ることを検証）:
 
 ```lisp
 ;;! error_at: 7:14
 ;;! error_contains: undefined variable
 ```
+
+`tests/determinism.rs` は `risp emit-llvm` を複数回実行し、LLVM IR がバイト一致することを確認する。
 
 ## 実装方針
 
@@ -348,15 +371,17 @@ cargo run -- run examples/hello.rsp
 ### Phase 4 — 抽象化
 - [x] trait / impl（静的ディスパッチ MVP。メソッド名は trait 間で一意）
 - [x] ジェネリクス（`defn` の単相化 MVP。型パラメータ + trait bound）
-- [x] マクロ（`defmacro`、非衛生的な構文置換 MVP）
+- [x] マクロ（`defmacro`。導入する `let`/`match` 束縛を衛生化した構文置換 MVP）
 - [x] REPL（inkwell::execution_engine でJIT）
 - [x] モジュール（`(import name)` / 修飾名 `mod/f` MVP）
 
 ### Phase 5 — Nice to have
 - [x] 所有権・借用検査（Named / Box / Vec ムーブ + take-on-move codegen。`(borrow)` / Ref 引数。戻り値・ADT への Ref は禁止）
-- [x] `emit_drop` 一般化・ADT の `str` / `Box`・再帰 enum・本物の `&T` ポインタ
+- [x] `emit_drop` 一般化・ADT の `str` / `Box`・再帰 enum・本物の `(Ref T)`（表示は `&T`）ポインタ
 - [x] `(Rc T)` / `(Weak T)` / `(Vec i32)`（ランタイム `risp_rc_*` / `risp_vec_i32_*`）
 - [x] FFI（`(extern "C" …)`）
+- [x] 名前・型検証の強化（予約名・unit 値位置・重複引数・前方参照・`main` シグネチャ）
+- [x] 実行時安全性（配列境界・除算オーバーフロー・飽和キャスト）
 - [ ] `Vec` の要素型拡張（`i64` / `bool` / `str` など）
 - [ ] モジュール検索パスの拡張 / 再エクスポート
 

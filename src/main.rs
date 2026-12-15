@@ -117,10 +117,10 @@ fn plain<E: std::fmt::Display>(e: E) -> String {
 fn render_frontend(file: &str, src: &str, e: &FrontendError) -> String {
     match e {
         FrontendError::Lex(le) => render(file, src, Loc::point(le.byte()), &le.to_string()),
-        FrontendError::Parse(pe) => match pe.byte() {
-            Some(b) => render(file, src, Loc::point(b), &pe.to_string()),
-            None => format!("error: {pe}\n  --> {file}\n"),
-        },
+        FrontendError::Parse(pe) => {
+            let loc = pe.byte().map(Loc::point).unwrap_or_else(|| Loc::eof(src));
+            render(file, src, loc, &pe.to_string())
+        }
     }
 }
 
