@@ -1,0 +1,19 @@
+; NaN comparisons: `=` and ordering are false, `!=` is true.
+;;! stdout: false
+;;! stdout: true
+;;! stdout: false
+;;! stdout: false
+;;! stdout: false
+;;! stdout: false
+;;! exit: 0
+
+(defn main [] -> i32
+  (let [nan: f64 (/ 0.0 0.0)]
+    (do
+      (println (= nan nan))
+      (println (!= nan nan))
+      (println (< nan nan))
+      (println (> nan nan))
+      (println (<= nan nan))
+      (println (>= nan nan))
+      0)))

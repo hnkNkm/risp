@@ -1,0 +1,6 @@
+; NUL escapes are rejected because strings are NUL-terminated at runtime.
+;;! error_at: 6:14
+;;! error_contains: invalid escape sequence
+
+(defn main [] -> i32
+  (println "a\0b"))

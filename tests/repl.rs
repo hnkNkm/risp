@@ -57,6 +57,13 @@ fn repl_piped_runtime_ops() {
             "(let [a: (Rc i32) (rc 1)] (rc-is-null (upgrade (downgrade a))))"
         )
         .unwrap();
+        writeln!(stdin, "(mod 5.5 2.0)").unwrap();
+        writeln!(stdin, "(mod 7.5f32 4.0f32)").unwrap();
+        writeln!(stdin, "(as i32 (* 12345.0f32 1.0f32))").unwrap();
+        writeln!(stdin, "(as i64 (* 54321.0f32 1.0f32))").unwrap();
+        writeln!(stdin, "(as i32 (* 3000000000.0 1.0))").unwrap();
+        writeln!(stdin, "(as i64 (* 10000000000000000000.0 1.0))").unwrap();
+        writeln!(stdin, "(/ 12345 5)").unwrap();
         writeln!(stdin, ":quit").unwrap();
     }
 
@@ -67,7 +74,21 @@ fn repl_piped_runtime_ops() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for expected in ["こんにちは!", "5", "true", "9", "7", "false"] {
+    for expected in [
+        "こんにちは!",
+        "5",
+        "true",
+        "9",
+        "7",
+        "false",
+        "1.5",
+        "3.5",
+        "12345",
+        "54321",
+        "2147483647",
+        "9223372036854775807",
+        "2469",
+    ] {
         assert!(
             stdout.contains(expected),
             "missing {expected:?} in stdout:\n{stdout}"

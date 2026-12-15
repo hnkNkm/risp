@@ -1,0 +1,46 @@
+; Saturating float -> int casts: NaN -> 0, out-of-range clamps, else truncates.
+;;! stdout: 0
+;;! stdout: 0
+;;! stdout: 2147483647
+;;! stdout: -2147483648
+;;! stdout: 9223372036854775807
+;;! stdout: -9223372036854775808
+;;! stdout: 3
+;;! stdout: -3
+;;! stdout: 3
+;;! stdout: 0
+;;! stdout: 2147483647
+;;! stdout: -2147483648
+;;! stdout: 9223372036854775807
+;;! stdout: -9223372036854775808
+;;! stdout: 3
+;;! exit: 0
+
+(defn main [] -> i32
+  (let [nan: f64 (/ 0.0 0.0)
+        big32: f64 (* 3000000000.0 1.0)
+        neg_big32: f64 (* -3000000000.0 1.0)
+        big64: f64 10000000000000000000.0
+        neg_big64: f64 -10000000000000000000.0
+        nan32: f32 (/ 0.0f32 0.0f32)
+        big32_f32: f32 (* 3000000000.0f32 1.0f32)
+        neg_big32_f32: f32 (* -3000000000.0f32 1.0f32)
+        big64_f32: f32 (* 10000000000000000000.0f32 1.0f32)
+        neg_big64_f32: f32 (* -10000000000000000000.0f32 1.0f32)]
+    (do
+      (println (as i32 nan))
+      (println (as i64 nan))
+      (println (as i32 big32))
+      (println (as i32 neg_big32))
+      (println (as i64 big64))
+      (println (as i64 neg_big64))
+      (println (as i32 3.9))
+      (println (as i32 -3.9))
+      (println (as i64 3.9))
+      (println (as i32 nan32))
+      (println (as i32 big32_f32))
+      (println (as i32 neg_big32_f32))
+      (println (as i64 big64_f32))
+      (println (as i64 neg_big64_f32))
+      (println (as i64 3.9f32))
+      0)))

@@ -129,6 +129,90 @@ fn aset_out_of_bounds_aborts() {
     );
 }
 
+fn assert_arith_failure(tag: &str, src: &str, expected_detail: &str) {
+    let (success, _, stdout, stderr) = build_and_run(tag, src);
+    assert!(
+        !success,
+        "{tag}: expected runtime abort, stdout={stdout:?}, stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("risp runtime error") && stderr.contains(expected_detail),
+        "{tag}: unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn division_by_zero_aborts() {
+    let div = r#"
+(defn main [] -> i32
+  (/ 1 0))
+"#;
+    assert_arith_failure("div-zero", div, "division by zero");
+
+    let rem = r#"
+(defn main [] -> i32
+  (mod 1 0))
+"#;
+    assert_arith_failure("mod-zero", rem, "division by zero");
+
+    let div64 = r#"
+(defn main [] -> i32
+  (do
+    (/ 1i64 0i64)
+    0))
+"#;
+    assert_arith_failure("div64-zero", div64, "division by zero");
+}
+
+#[test]
+fn integer_division_overflow_aborts() {
+    let div = r#"
+(defn main [] -> i32
+  (/ -2147483648i32 -1))
+"#;
+    assert_arith_failure("div-overflow", div, "integer overflow");
+
+    let rem = r#"
+(defn main [] -> i32
+  (mod -2147483648i32 -1))
+"#;
+    assert_arith_failure("mod-overflow", rem, "integer overflow");
+
+    let div64 = r#"
+(defn main [] -> i32
+  (do
+    (/ -9223372036854775808i64 -1i64)
+    0))
+"#;
+    assert_arith_failure("div64-overflow", div64, "integer overflow");
+
+    let rem64 = r#"
+(defn main [] -> i32
+  (do
+    (mod -9223372036854775808i64 -1i64)
+    0))
+"#;
+    assert_arith_failure("mod64-overflow", rem64, "integer overflow");
+}
+
+#[test]
+fn integer_division_still_works() {
+    let src = r#"
+(defn main [] -> i32
+  (if (and (= (/ 7 2) 3)
+           (and (= (mod 7 2) 1)
+                (and (= (/ -7 2) -3)
+                     (and (= (mod -7 2) -1)
+                          (= (/ -2147483648i32 1) -2147483648i32)))))
+    (do (println "ok") 0)
+    1))
+"#;
+    let (success, code, stdout, stderr) = build_and_run("div-works", src);
+    assert!(success, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout.trim(), "ok");
+}
+
 #[test]
 fn in_bounds_array_access_still_works() {
     let src = r#"

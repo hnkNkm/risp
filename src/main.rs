@@ -199,6 +199,7 @@ fn build(input: &Path, output: Option<&Path>) -> Result<PathBuf, String> {
         .arg(&runtime)
         .arg("-o")
         .arg(&out_path)
+        .arg("-lm")
         .status()
         .map_err(plain)?;
     if !status.success() {
