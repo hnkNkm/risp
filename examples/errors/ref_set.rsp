@@ -1,0 +1,13 @@
+; A reference local cannot be reassigned with set!.
+;;! error_at: 10:7
+;;! error_contains: cannot assign to reference local
+
+(struct Point [x: i32])
+
+(defn touch [p: Point] -> i32
+  (let [r: (Ref Point) (borrow p)]
+    (do
+      (set! r (borrow p))
+      (field r x))))
+
+(defn main [] -> i32 0)

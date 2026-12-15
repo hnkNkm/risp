@@ -1,0 +1,9 @@
+; Moving a move-type field out of a shared borrow is rejected.
+;;! error_at: 9:12
+;;! error_contains: cannot move out of a reference
+
+(struct Holder [b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1))]
+    (unbox (field (borrow h) b))))

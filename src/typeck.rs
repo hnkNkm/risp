@@ -38,6 +38,8 @@ pub enum TypeError {
     ConstNotLiteral(Span),
     #[error("cannot assign to constant {0:?}")]
     AssignConst(String, Span),
+    #[error("cannot assign to reference local {0:?}")]
+    AssignRef(String, Span),
     #[error("array element type {0} is not supported")]
     BadArrayElem(Type, Span),
     #[error("ADT field/payload type {0} is not supported")]
@@ -149,6 +151,7 @@ impl TypeError {
             | TypeError::DuplicateParam(_, s)
             | TypeError::ConstNotLiteral(s)
             | TypeError::AssignConst(_, s)
+            | TypeError::AssignRef(_, s)
             | TypeError::BadArrayElem(_, s)
             | TypeError::BadAdtField(_, s)
             | TypeError::ArrayInSignature(s)
@@ -1014,6 +1017,9 @@ impl TypeCk {
                 } else {
                     return Err(TypeError::UndefinedVar(name.clone(), span));
                 };
+                if matches!(expected, Type::Ref(_)) {
+                    return Err(TypeError::AssignRef(name.clone(), span));
+                }
                 let val_span = value.span;
                 let vt = self.check_expr(value, env, UseMode::Move)?;
                 expect(&expected, &vt, val_span)?;
@@ -1089,6 +1095,7 @@ impl TypeCk {
             }
             ExprKind::Field { base, field } => {
                 let bt = self.check_expr(base, env, UseMode::Ref)?;
+                let via_ref = matches!(&bt, Type::Ref(_));
                 let Some(n) = named_struct_of(&bt) else {
                     return Err(TypeError::FieldOnNonStruct(bt, span));
                 };
@@ -1099,7 +1106,14 @@ impl TypeCk {
                 let Some(f) = sdef.fields.iter().find(|f| f.name == *field) else {
                     return Err(TypeError::UnknownField(field.clone(), bt, span));
                 };
-                f.ty.clone()
+                let field_ty = f.ty.clone();
+                if is_move_type(&field_ty) {
+                    if via_ref {
+                        return Err(TypeError::MoveOutOfRef(span));
+                    }
+                    mark_place_base_moved(base.as_ref(), env);
+                }
+                field_ty
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, arms, env, span, mode)?
@@ -1947,6 +1961,20 @@ fn expect(expected: &Type, found: &Type, span: Span) -> Result<(), TypeError> {
     }
 }
 
+/// Conservatively mark the root local of a place expression as moved after a
+/// move-type field is taken out of it.
+fn mark_place_base_moved(place: &Expr, env: &mut Env) {
+    match &place.kind {
+        ExprKind::Var(name) => {
+            if let Some(local) = env.get_mut(name) {
+                local.moved = true;
+            }
+        }
+        ExprKind::Field { base, .. } => mark_place_base_moved(base, env),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2474,5 +2502,131 @@ mod tests {
         let mut prog = parser::parse("(defn f [] -> i32 0)").expect("parse");
         assert!(TypeCk::new().check_ex(&mut prog, false).is_ok());
         assert!(check_src("(defn main [] -> i32 0)").is_ok());
+    }
+
+    #[test]
+    fn moving_field_out_of_shared_ref_is_rejected() {
+        let src = r#"
+(struct Holder [b: (Box i32), n: i32])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1) 2)]
+    (unbox (field (borrow h) b))))
+"#;
+        let err = check_src(src).expect_err("moving a field out of a ref should fail");
+        match err {
+            TypeError::MoveOutOfRef(span) => {
+                let expected = src.find("(field (borrow h) b)").unwrap();
+                assert_eq!(span.start, expected);
+            }
+            other => panic!("expected MoveOutOfRef, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_field_through_shared_ref_is_allowed() {
+        let src = r#"
+(struct Point [x: i32, y: i32])
+
+(defn sum [r: (Ref Point)] -> i32
+  (+ (field r x) (field r y)))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (+ (sum (borrow p)) (field (borrow p) x))))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn moving_box_field_twice_is_rejected() {
+        let src = r#"
+(struct Holder [b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1))]
+    (do
+      (unbox (field h b))
+      (unbox (field h b)))))
+"#;
+        let err = check_src(src).expect_err("second move of a field should fail");
+        match err {
+            TypeError::UseAfterMove(name, _) => assert_eq!(name, "h"),
+            other => panic!("expected UseAfterMove, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn using_struct_after_field_move_is_rejected() {
+        let src = r#"
+(struct Holder [b: (Box i32), n: i32])
+
+(defn take [h: Holder] -> i32 0)
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1) 2)]
+    (do
+      (unbox (field h b))
+      (take h))))
+"#;
+        let err = check_src(src).expect_err("using a struct after moving a field should fail");
+        match err {
+            TypeError::UseAfterMove(name, _) => assert_eq!(name, "h"),
+            other => panic!("expected UseAfterMove, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_fields_can_be_read_repeatedly() {
+        let src = r#"
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (+ (field p x)
+       (+ (field p y)
+          (+ (field p x) (field p y))))))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn set_to_ref_local_is_rejected() {
+        let src = r#"
+(struct Point [x: i32])
+
+(defn touch [p: Point] -> i32
+  (let [r: (Ref Point) (borrow p)]
+    (do
+      (set! r (borrow p))
+      (field r x))))
+
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(src).expect_err("set! on a Ref local should fail");
+        match err {
+            TypeError::AssignRef(name, span) => {
+                assert_eq!(name, "r");
+                let expected = src.find("(set! r (borrow p))").unwrap();
+                assert_eq!(span.start, expected);
+            }
+            other => panic!("expected AssignRef, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn let_bound_borrow_and_ref_param_are_allowed() {
+        let src = r#"
+(struct Point [x: i32, y: i32])
+
+(defn point-x [r: (Ref Point)] -> i32
+  (field r x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (let [r: (Ref Point) (borrow p)]
+      (+ (point-x (borrow p)) (+ (field r x) (field r y))))))
+"#;
+        assert!(check_src(src).is_ok());
     }
 }

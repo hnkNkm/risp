@@ -1,0 +1,11 @@
+; A move-type field cannot be moved out of the same struct local twice.
+;;! error_at: 11:21
+;;! error_contains: use of moved value
+
+(struct Holder [b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1))]
+    (do
+      (unbox (field h b))
+      (unbox (field h b)))))

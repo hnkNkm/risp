@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn risp_str_len(s: *mut c_void) -> i32;
     fn risp_str_cstr(s: *mut c_void) -> *const i8;
     fn risp_str_eq(a: *mut c_void, b: *mut c_void) -> i32;
+    fn risp_array_bounds_fail(idx: i32, len: i32);
 
     fn risp_box_alloc(size: usize) -> *mut c_void;
     fn risp_box_free(p: *mut c_void);
@@ -269,6 +270,10 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
     map("risp_str_len", risp_str_len as *const () as usize);
     map("risp_str_cstr", risp_str_cstr as *const () as usize);
     map("risp_str_eq", risp_str_eq as *const () as usize);
+    map(
+        "risp_array_bounds_fail",
+        risp_array_bounds_fail as *const () as usize,
+    );
 
     map("risp_box_alloc", risp_box_alloc as *const () as usize);
     map("risp_box_free", risp_box_free as *const () as usize);
