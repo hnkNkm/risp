@@ -32,6 +32,13 @@ unsafe extern "C" {
     fn risp_str_cstr(s: *mut c_void) -> *const i8;
     fn risp_str_eq(a: *mut c_void, b: *mut c_void) -> i32;
     fn risp_array_bounds_fail(idx: i32, len: i32);
+    fn risp_arith_fail(kind: i32);
+    fn risp_f64_to_i32(x: f64) -> i32;
+    fn risp_f64_to_i64(x: f64) -> i64;
+    fn risp_f32_to_i32(x: f32) -> i32;
+    fn risp_f32_to_i64(x: f32) -> i64;
+    fn fmod(x: f64, y: f64) -> f64;
+    fn fmodf(x: f32, y: f32) -> f32;
 
     fn risp_box_alloc(size: usize) -> *mut c_void;
     fn risp_box_free(p: *mut c_void);
@@ -274,6 +281,13 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
         "risp_array_bounds_fail",
         risp_array_bounds_fail as *const () as usize,
     );
+    map("risp_arith_fail", risp_arith_fail as *const () as usize);
+    map("risp_f64_to_i32", risp_f64_to_i32 as *const () as usize);
+    map("risp_f64_to_i64", risp_f64_to_i64 as *const () as usize);
+    map("risp_f32_to_i32", risp_f32_to_i32 as *const () as usize);
+    map("risp_f32_to_i64", risp_f32_to_i64 as *const () as usize);
+    map("fmod", fmod as *const () as usize);
+    map("fmodf", fmodf as *const () as usize);
 
     map("risp_box_alloc", risp_box_alloc as *const () as usize);
     map("risp_box_free", risp_box_free as *const () as usize);

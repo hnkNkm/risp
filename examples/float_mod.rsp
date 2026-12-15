@@ -1,0 +1,10 @@
+; Floating-point remainder — verifies f64/f32 mod codegen and libm linkage.
+;;! stdout: 1.5
+;;! stdout: 1.5
+;;! exit: 0
+
+(defn main [] -> i32
+  (do
+    (println (mod 5.5 2.0))
+    (println (mod 7.5f32 2.0f32))
+    0))

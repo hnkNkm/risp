@@ -142,6 +142,37 @@ impl<'ctx> Codegen<'ctx> {
             self.module
                 .add_function("risp_array_bounds_fail", bounds_fail_ty, None),
         );
+        let arith_fail_ty = void_ty.fn_type(&[i32_ty.into()], false);
+        self.fns.insert(
+            "risp_arith_fail".into(),
+            self.module.add_function("risp_arith_fail", arith_fail_ty, None),
+        );
+        let f64_ty = self.context.f64_type();
+        let f32_ty = self.context.f32_type();
+        let f64_to_i32_ty = i32_ty.fn_type(&[f64_ty.into()], false);
+        self.fns.insert(
+            "risp_f64_to_i32".into(),
+            self.module
+                .add_function("risp_f64_to_i32", f64_to_i32_ty, None),
+        );
+        let f64_to_i64_ty = self.context.i64_type().fn_type(&[f64_ty.into()], false);
+        self.fns.insert(
+            "risp_f64_to_i64".into(),
+            self.module
+                .add_function("risp_f64_to_i64", f64_to_i64_ty, None),
+        );
+        let f32_to_i32_ty = i32_ty.fn_type(&[f32_ty.into()], false);
+        self.fns.insert(
+            "risp_f32_to_i32".into(),
+            self.module
+                .add_function("risp_f32_to_i32", f32_to_i32_ty, None),
+        );
+        let f32_to_i64_ty = self.context.i64_type().fn_type(&[f32_ty.into()], false);
+        self.fns.insert(
+            "risp_f32_to_i64".into(),
+            self.module
+                .add_function("risp_f32_to_i64", f32_to_i64_ty, None),
+        );
         let from_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
             "risp_str_from_cstr".into(),
@@ -1188,6 +1219,21 @@ impl<'ctx> Codegen<'ctx> {
             .basic()
             .ok_or_else(|| CodegenError::Internal(format!("{name} returned void")))?
             .into_pointer_value())
+    }
+
+    fn rt_call1(
+        &self,
+        name: &str,
+        arg: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        let f = self.fns[name];
+        let call = self
+            .builder
+            .build_call(f, &[arg.into()], name)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        call.try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal(format!("{name} returned void")))
     }
 
     fn rt_str_retain(&self, p: PointerValue<'ctx>) -> Result<PointerValue<'ctx>, CodegenError> {
@@ -2344,26 +2390,10 @@ impl<'ctx> Codegen<'ctx> {
                 .build_signed_int_to_float(v.into_int_value(), self.context.f64_type(), "sitofp")
                 .map_err(llvm)?
                 .into()),
-            (Type::F32, Type::I32) => Ok(self
-                .builder
-                .build_float_to_signed_int(v.into_float_value(), self.context.i32_type(), "fptosi")
-                .map_err(llvm)?
-                .into()),
-            (Type::F32, Type::I64) => Ok(self
-                .builder
-                .build_float_to_signed_int(v.into_float_value(), self.context.i64_type(), "fptosi")
-                .map_err(llvm)?
-                .into()),
-            (Type::F64, Type::I32) => Ok(self
-                .builder
-                .build_float_to_signed_int(v.into_float_value(), self.context.i32_type(), "fptosi")
-                .map_err(llvm)?
-                .into()),
-            (Type::F64, Type::I64) => Ok(self
-                .builder
-                .build_float_to_signed_int(v.into_float_value(), self.context.i64_type(), "fptosi")
-                .map_err(llvm)?
-                .into()),
+            (Type::F32, Type::I32) => self.rt_call1("risp_f32_to_i32", v),
+            (Type::F32, Type::I64) => self.rt_call1("risp_f32_to_i64", v),
+            (Type::F64, Type::I32) => self.rt_call1("risp_f64_to_i32", v),
+            (Type::F64, Type::I64) => self.rt_call1("risp_f64_to_i64", v),
             _ => Err(CodegenError::Internal(format!("unsupported cast {from} -> {to}"))),
         }
     }
@@ -2782,8 +2812,87 @@ impl<'ctx> Codegen<'ctx> {
         Ok(n)
     }
 
+    /// Emit runtime checks for signed integer `/` and `mod`: reject a zero
+    /// divisor and the `INT_MIN / -1` / `INT_MIN % -1` overflow pair before
+    /// executing LLVM's `sdiv`/`srem`, which would otherwise be UB.
+    fn emit_int_div_check(
+        &mut self,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        ty: &Type,
+    ) -> Result<(), CodegenError> {
+        let fv = self
+            .builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap();
+        let check_bb = self.context.append_basic_block(fv, "intdiv.check");
+        let fail_zero_bb = self.context.append_basic_block(fv, "intdiv.zero");
+        let fail_ovf_bb = self.context.append_basic_block(fv, "intdiv.overflow");
+        let ok_bb = self.context.append_basic_block(fv, "intdiv.ok");
+        let int_ty = match ty {
+            Type::I32 => self.context.i32_type(),
+            Type::I64 => self.context.i64_type(),
+            other => return Err(CodegenError::Internal(format!("int div on {other}"))),
+        };
+        let zero = int_ty.const_zero();
+        let is_zero = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, b, zero, "divisor.zero")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_conditional_branch(is_zero, fail_zero_bb, check_bb)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        self.builder.position_at_end(check_bb);
+        let min = match ty {
+            Type::I32 => int_ty.const_int(i32::MIN as i64 as u64, true),
+            Type::I64 => int_ty.const_int(i64::MIN as u64, true),
+            _ => unreachable!(),
+        };
+        let neg_one = int_ty.const_int(-1i64 as u64, true);
+        let lhs_min = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, a, min, "dividend.min")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let rhs_neg_one = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, b, neg_one, "divisor.minus1")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let overflow = self
+            .builder
+            .build_and(lhs_min, rhs_neg_one, "div.overflow")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_conditional_branch(overflow, fail_ovf_bb, ok_bb)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        let fail_fn = self.fns["risp_arith_fail"];
+        let kind_zero = self.context.i32_type().const_zero();
+        self.builder.position_at_end(fail_zero_bb);
+        self.builder
+            .build_call(fail_fn, &[kind_zero.into()], "arith.divzero")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_unreachable()
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        let kind_ovf = self.context.i32_type().const_int(1, false);
+        self.builder.position_at_end(fail_ovf_bb);
+        self.builder
+            .build_call(fail_fn, &[kind_ovf.into()], "arith.ovf")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_unreachable()
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        self.builder.position_at_end(ok_bb);
+        Ok(())
+    }
+
     fn emit_arith(
-        &self,
+        &mut self,
         op: &str,
         a: BasicValueEnum<'ctx>,
         b: BasicValueEnum<'ctx>,
@@ -2797,8 +2906,14 @@ impl<'ctx> Codegen<'ctx> {
                     "+" => self.builder.build_int_add(a, b, "add"),
                     "-" => self.builder.build_int_sub(a, b, "sub"),
                     "*" => self.builder.build_int_mul(a, b, "mul"),
-                    "/" => self.builder.build_int_signed_div(a, b, "div"),
-                    "mod" => self.builder.build_int_signed_rem(a, b, "mod"),
+                    "/" => {
+                        self.emit_int_div_check(a, b, result_ty)?;
+                        self.builder.build_int_signed_div(a, b, "div")
+                    }
+                    "mod" => {
+                        self.emit_int_div_check(a, b, result_ty)?;
+                        self.builder.build_int_signed_rem(a, b, "mod")
+                    }
                     _ => unreachable!(),
                 }
                 .map_err(|e| CodegenError::Llvm(e.to_string()))?;
@@ -2848,7 +2963,7 @@ impl<'ctx> Codegen<'ctx> {
                 ">" => FloatPredicate::OGT,
                 ">=" => FloatPredicate::OGE,
                 "=" => FloatPredicate::OEQ,
-                "!=" => FloatPredicate::ONE,
+                "!=" => FloatPredicate::UNE,
                 _ => unreachable!(),
             };
             self.builder

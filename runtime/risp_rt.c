@@ -93,6 +93,58 @@ void risp_array_bounds_fail(int idx, int len) {
     abort();
 }
 
+void risp_arith_fail(int kind) {
+    switch (kind) {
+    case 0:
+        fprintf(stderr, "risp runtime error: division by zero\n");
+        break;
+    case 1:
+        fprintf(stderr, "risp runtime error: integer overflow\n");
+        break;
+    default:
+        fprintf(stderr, "risp runtime error: arithmetic error\n");
+        break;
+    }
+    fflush(stderr);
+    abort();
+}
+
+int32_t risp_f64_to_i32(double x) {
+    if (x != x) {
+        return 0;
+    }
+    if (x >= 2147483648.0) {
+        return INT32_MAX;
+    }
+    if (x <= -2147483648.0) {
+        return INT32_MIN;
+    }
+    return (int32_t)x;
+}
+
+int64_t risp_f64_to_i64(double x) {
+    if (x != x) {
+        return 0;
+    }
+    // (double)INT64_MAX rounds up to 2^63, so compare against exact +/-2^63
+    // bounds instead of INT64_MIN/INT64_MAX thresholds.
+    if (x >= 9223372036854775808.0) {
+        return INT64_MAX;
+    }
+    if (x <= -9223372036854775808.0) {
+        return INT64_MIN;
+    }
+    return (int64_t)x;
+}
+
+int32_t risp_f32_to_i32(float x) {
+    return risp_f64_to_i32((double)x);
+}
+
+int64_t risp_f32_to_i64(float x) {
+    return risp_f64_to_i64((double)x);
+}
+
 void *risp_box_alloc(size_t size) {
     void *p = malloc(size ? size : 1);
     if (!p) {

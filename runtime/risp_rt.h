@@ -2,6 +2,7 @@
 #define RISP_RT_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,19 @@ const char *risp_str_cstr(RispString *s);
 
 /** Report an out-of-bounds array access to stderr and abort. */
 void risp_array_bounds_fail(int idx, int len);
+
+/**
+ * Report an arithmetic fault to stderr and abort.
+ * kind 0 = division by zero, kind 1 = integer overflow.
+ */
+void risp_arith_fail(int kind);
+
+/* Saturating float-to-int conversions (Rust-like): NaN -> 0, out-of-range
+ * clamps to the integer bounds, otherwise truncates toward zero. */
+int32_t risp_f64_to_i32(double x);
+int64_t risp_f64_to_i64(double x);
+int32_t risp_f32_to_i32(float x);
+int64_t risp_f32_to_i64(float x);
 
 /** Allocate `size` bytes for a `Box` (aborts on OOM). */
 void *risp_box_alloc(size_t size);

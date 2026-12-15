@@ -263,7 +263,6 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), LexError> {
                     'r' => '\r',
                     '\\' => '\\',
                     '"' => '"',
-                    '0' => '\0',
                     other => return Err(LexError::InvalidEscape(other, i)),
                 };
                 out.push(ch);
@@ -333,13 +332,26 @@ mod tests {
 
     #[test]
     fn lex_mixed_utf8_and_escapes() {
-        let src = r#""日本語\n\t\r\0\\\"ok""#;
+        let src = r#""日本語\n\t\r\\\"ok""#;
         let toks = lex(src).unwrap();
         match &toks[0].tok {
-            Token::Str(s) => assert_eq!(s, "日本語\n\t\r\0\\\"ok"),
+            Token::Str(s) => assert_eq!(s, "日本語\n\t\r\\\"ok"),
             other => panic!("expected string, got {other:?}"),
         }
         assert_eq!(toks[0].span, Span::new(0, src.len()));
+    }
+
+    #[test]
+    fn nul_escape_is_rejected() {
+        let src = "\"a\\0b\"";
+        let e = lex(src).unwrap_err();
+        match e {
+            LexError::InvalidEscape(c, b) => {
+                assert_eq!(c, '0');
+                assert_eq!(b, src.find('\\').unwrap());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
