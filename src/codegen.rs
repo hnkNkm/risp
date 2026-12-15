@@ -136,6 +136,12 @@ impl<'ctx> Codegen<'ctx> {
 
         // Rc string runtime (see runtime/risp_rt.c)
         let void_ty = self.context.void_type();
+        let bounds_fail_ty = void_ty.fn_type(&[i32_ty.into(), i32_ty.into()], false);
+        self.fns.insert(
+            "risp_array_bounds_fail".into(),
+            self.module
+                .add_function("risp_array_bounds_fail", bounds_fail_ty, None),
+        );
         let from_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
             "risp_str_from_cstr".into(),
@@ -2104,6 +2110,53 @@ impl<'ctx> Codegen<'ctx> {
         Ok(alloca)
     }
 
+    /// Emit a runtime check that `0 <= idx < len`, branching to an abort block
+    /// on failure and continuing in a fresh block on success.
+    fn emit_array_bounds_check(
+        &mut self,
+        idx: IntValue<'ctx>,
+        len: u32,
+    ) -> Result<(), CodegenError> {
+        let fv = self
+            .builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap();
+        let ok_bb = self.context.append_basic_block(fv, "array.ok");
+        let fail_bb = self.context.append_basic_block(fv, "array.oob");
+        let i32_ty = self.context.i32_type();
+        let zero = i32_ty.const_zero();
+        let len_const = i32_ty.const_int(len as u64, false);
+        let negative = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, idx, zero, "idx.neg")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let too_large = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, idx, len_const, "idx.high")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let out_of_bounds = self
+            .builder
+            .build_or(negative, too_large, "idx.oob")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_conditional_branch(out_of_bounds, fail_bb, ok_bb)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        self.builder.position_at_end(fail_bb);
+        let fail_fn = self.fns["risp_array_bounds_fail"];
+        self.builder
+            .build_call(fail_fn, &[idx.into(), len_const.into()], "bounds.fail")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_unreachable()
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        self.builder.position_at_end(ok_bb);
+        Ok(())
+    }
+
     fn emit_aget(&mut self, args: &[Expr]) -> Result<BasicValueEnum<'ctx>, CodegenError> {
         let arr_ast_ty = Self::expr_ty(&args[0])?.clone();
         let Type::Array { elem, len } = arr_ast_ty else {
@@ -2117,6 +2170,7 @@ impl<'ctx> Codegen<'ctx> {
             .emit_expr(&args[1])?
             .ok_or_else(|| CodegenError::Internal("aget idx".into()))?
             .into_int_value();
+        self.emit_array_bounds_check(idx, len)?;
         let arr_ty = llvm_array_type(self.context, &elem, len);
         let zero = self.context.i32_type().const_int(0, false);
         let ep = unsafe {
@@ -2146,6 +2200,7 @@ impl<'ctx> Codegen<'ctx> {
         let val = self
             .emit_expr(&args[2])?
             .ok_or_else(|| CodegenError::Internal("aset! val".into()))?;
+        self.emit_array_bounds_check(idx, len)?;
         let arr_ty = llvm_array_type(self.context, &elem, len);
         let zero = self.context.i32_type().const_int(0, false);
         let ep = unsafe {

@@ -1,0 +1,147 @@
+//! End-to-end runtime checks for array bounds safety.
+//!
+//! These tests build and run small native programs so out-of-bounds accesses
+//! abort inside the produced executable, never inside the test harness.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "risp-runtime-{}-{tag}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_and_run(tag: &str, src: &str) -> (bool, Option<i32>, String, String) {
+    let dir = TempDir::new(tag);
+    let rsp = dir.0.join(format!("{tag}.rsp"));
+    let exe = dir.0.join(format!("{tag}.bin"));
+    fs::write(&rsp, src).expect("write source");
+
+    let build = Command::new(env!("CARGO_BIN_EXE_risp"))
+        .arg("build")
+        .arg(&rsp)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("spawn risp build");
+    assert!(
+        build.status.success(),
+        "risp build failed for {tag}:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let out = Command::new(&exe).output().expect("run built binary");
+    (
+        out.status.success(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn assert_bounds_failure(tag: &str, src: &str, expected_detail: &str) {
+    let (success, _, stdout, stderr) = build_and_run(tag, src);
+    assert!(
+        !success,
+        "{tag}: expected runtime abort, stdout={stdout:?}, stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("array index") && stderr.contains(expected_detail),
+        "{tag}: unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn aget_out_of_bounds_aborts() {
+    let negative = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (aget a -1)))
+"#;
+    assert_bounds_failure(
+        "aget-negative",
+        negative,
+        "array index -1 out of bounds for array of length 3",
+    );
+
+    let too_large = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (aget a 3)))
+"#;
+    assert_bounds_failure(
+        "aget-too-large",
+        too_large,
+        "array index 3 out of bounds for array of length 3",
+    );
+}
+
+#[test]
+fn aset_out_of_bounds_aborts() {
+    let negative = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (do
+      (aset! a -1 9)
+      0)))
+"#;
+    assert_bounds_failure(
+        "aset-negative",
+        negative,
+        "array index -1 out of bounds for array of length 3",
+    );
+
+    let too_large = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (do
+      (aset! a 3 9)
+      0)))
+"#;
+    assert_bounds_failure(
+        "aset-too-large",
+        too_large,
+        "array index 3 out of bounds for array of length 3",
+    );
+}
+
+#[test]
+fn in_bounds_array_access_still_works() {
+    let src = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (do
+      (aset! a 2 30)
+      (if (and (= (aget a 0) 1) (= (aget a 2) 30))
+        (do (println "ok") 0)
+        1))))
+"#;
+    let (success, code, stdout, stderr) = build_and_run("array-in-bounds", src);
+    assert!(success, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout.trim(), "ok");
+}

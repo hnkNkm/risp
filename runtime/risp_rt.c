@@ -1,5 +1,6 @@
 #include "risp_rt.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,6 +80,17 @@ int risp_str_eq(RispString *a, RispString *b) {
 
 const char *risp_str_cstr(RispString *s) {
     return s ? s->data : "";
+}
+
+void risp_array_bounds_fail(int idx, int len) {
+    fprintf(
+        stderr,
+        "risp runtime error: array index %d out of bounds for array of length %d\n",
+        idx,
+        len
+    );
+    fflush(stderr);
+    abort();
 }
 
 void *risp_box_alloc(size_t size) {

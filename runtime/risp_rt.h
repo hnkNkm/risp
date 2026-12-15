@@ -30,6 +30,9 @@ int risp_str_eq(RispString *a, RispString *b);
 /** Borrowed NUL-terminated pointer for printf/puts. */
 const char *risp_str_cstr(RispString *s);
 
+/** Report an out-of-bounds array access to stderr and abort. */
+void risp_array_bounds_fail(int idx, int len);
+
 /** Allocate `size` bytes for a `Box` (aborts on OOM). */
 void *risp_box_alloc(size_t size);
 
