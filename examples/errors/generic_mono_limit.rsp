@@ -1,0 +1,10 @@
+; Recursive generic with growing type arguments must stop at the instantiation limit.
+;;! error_at: 8:3
+;;! error_contains: generic instantiation limit exceeded
+;;! error_contains: "f"
+;;! error_contains: nesting depth
+
+(defn f [T] [x: T] -> i32
+  (f (box x)))
+
+(defn main [] -> i32 (f 0))
