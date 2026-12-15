@@ -1,0 +1,7 @@
+; An integer literal may only use i32/i64 suffixes.
+;;! error_at: 7:13
+;;! error_contains: type suffix
+;;! error_contains: does not match literal kind
+
+(defn main [] -> i32
+  (println 5f32))

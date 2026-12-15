@@ -1,0 +1,7 @@
+; A float literal may only use f32/f64 suffixes.
+;;! error_at: 7:16
+;;! error_contains: type suffix
+;;! error_contains: does not match literal kind
+
+(defn main [] -> i32
+  (println 12.5i32))

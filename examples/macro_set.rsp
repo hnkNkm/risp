@@ -1,0 +1,22 @@
+; Macro set! targets a call-site variable; introduced binders stay hygienic.
+;;! stdout: ok: macro set
+;;! exit: 0
+
+(defmacro bump [v]
+  (set! v (+ v 1)))
+
+(defmacro bump-local [delta]
+  (let [tmp: i32 0]
+    (do
+      (set! tmp (+ tmp delta))
+      tmp)))
+
+(defn main [] -> i32
+  (let [n: i32 40]
+    (do
+      (bump n)
+      (bump n)
+      (let [local: i32 (bump-local 2)]
+        (if (and (= n 42) (= local 2))
+          (do (println "ok: macro set") 0)
+          (do (println "FAIL: macro set") 1))))))

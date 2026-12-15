@@ -1,0 +1,7 @@
+; Ordering comparisons are not defined for str.
+;;! error_at: 7:10
+;;! error_contains: operator
+;;! error_contains: cannot be applied to str
+
+(defn main [] -> i32
+  (if (< "a" "b") 0 1))

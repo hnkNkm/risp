@@ -24,6 +24,9 @@ RispString *risp_str_concat(RispString *a, RispString *b);
 /** Byte length (not including NUL). */
 int risp_str_len(RispString *s);
 
+/** Value equality (byte-wise). NULL is treated as an empty string. */
+int risp_str_eq(RispString *a, RispString *b);
+
 /** Borrowed NUL-terminated pointer for printf/puts. */
 const char *risp_str_cstr(RispString *s);
 

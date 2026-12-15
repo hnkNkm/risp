@@ -1,0 +1,14 @@
+; Impl block omits a trait method.
+;;! error_at: 9:1
+;;! error_contains: missing method
+
+(trait Show
+  (show [self] -> str)
+  (debug [self] -> str))
+
+(impl Show for i32
+  (show [self] -> str
+    "i32"))
+
+(defn main [] -> i32
+  0)

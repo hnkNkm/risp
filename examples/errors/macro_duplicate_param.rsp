@@ -1,0 +1,9 @@
+; Macro parameters must have unique names.
+;;! error_at: 5:1
+;;! error_contains: duplicate macro parameter
+
+(defmacro dup [x x]
+  x)
+
+(defn main [] -> i32
+  (dup 1))

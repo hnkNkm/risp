@@ -65,6 +65,18 @@ int risp_str_len(RispString *s) {
     return s ? s->len : 0;
 }
 
+int risp_str_eq(RispString *a, RispString *b) {
+    int al = a ? a->len : 0;
+    int bl = b ? b->len : 0;
+    if (al != bl) {
+        return 0;
+    }
+    if (al == 0) {
+        return 1;
+    }
+    return memcmp(a->data, b->data, (size_t)al) == 0;
+}
+
 const char *risp_str_cstr(RispString *s) {
     return s ? s->data : "";
 }

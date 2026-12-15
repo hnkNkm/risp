@@ -1,6 +1,7 @@
 //! Type checker.
 
 use crate::ast::*;
+use crate::builtins::{self, Builtin, Operands};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
@@ -81,8 +82,32 @@ pub enum TypeError {
     },
     #[error("method {0:?} is not a member of trait {1}")]
     MethodNotInTrait(String, String, Span),
+    #[error("impl of trait {trait_name} for {ty} is missing method {method:?}")]
+    MissingImplMethod {
+        trait_name: String,
+        method: String,
+        ty: Type,
+        span: Span,
+    },
+    #[error("trait {trait_name} method {method:?} must take bare `self` as its first parameter")]
+    InvalidTraitMethodReceiver {
+        trait_name: String,
+        method: String,
+        span: Span,
+    },
+    #[error(
+        "impl of trait {trait_name} for {ty} method {method:?} must take bare `self` as its first parameter"
+    )]
+    InvalidImplMethodReceiver {
+        trait_name: String,
+        method: String,
+        ty: Type,
+        span: Span,
+    },
     #[error("ambiguous trait method name {0:?} (method names must be unique across traits)")]
     AmbiguousTraitMethod(String, Span),
+    #[error("trait method name {0:?} collides with builtin or special form")]
+    TraitMethodNameCollision(String, Span),
     #[error("undefined trait {0:?}")]
     UndefinedTrait(String, Span),
     #[error("trait method call requires at least one argument (receiver)")]
@@ -134,7 +159,11 @@ impl TypeError {
             | TypeError::MissingImpl { span: s, .. }
             | TypeError::DuplicateImpl { span: s, .. }
             | TypeError::MethodNotInTrait(_, _, s)
+            | TypeError::MissingImplMethod { span: s, .. }
+            | TypeError::InvalidTraitMethodReceiver { span: s, .. }
+            | TypeError::InvalidImplMethodReceiver { span: s, .. }
             | TypeError::AmbiguousTraitMethod(_, s)
+            | TypeError::TraitMethodNameCollision(_, s)
             | TypeError::UndefinedTrait(_, s)
             | TypeError::TraitCallNoReceiver(s)
             | TypeError::InferTypeParam(_, s)
@@ -206,6 +235,14 @@ fn expect_arg(expected: &Type, found: &Type, span: Span) -> Result<(), TypeError
         found: found.clone(),
         span,
     })
+}
+
+/// The parser encodes a bare `self` receiver as a param named `self`, with the
+/// `unit` placeholder type and a span covering only the `self` token.
+fn is_bare_self(param: &Param) -> bool {
+    param.name == "self"
+        && param.ty == Type::Unit
+        && param.span.end.saturating_sub(param.span.start) == "self".len()
 }
 
 fn reject_ref_return(ty: &Type, span: Span) -> Result<(), TypeError> {
@@ -383,23 +420,24 @@ impl TypeCk {
                     if !seen_methods.insert(m.name.clone()) {
                         return Err(TypeError::Duplicate(m.name.clone(), m.span));
                     }
+                    if builtins::is_builtin(&m.name) || builtins::is_special_form(&m.name) {
+                        return Err(TypeError::TraitMethodNameCollision(m.name.clone(), m.span));
+                    }
                     if self.trait_methods.contains_key(&m.name) {
                         return Err(TypeError::AmbiguousTraitMethod(m.name.clone(), m.span));
                     }
                     self.register_name(&m.name, m.span)?;
-                    if m.params.is_empty() {
-                        return Err(TypeError::Arity {
-                            name: m.name.clone(),
-                            expected: 1,
-                            got: 0,
-                            span: m.span,
-                        });
-                    }
-                    for (i, p) in m.params.iter().enumerate() {
-                        if i == 0 && p.name == "self" {
-                            // Bare / receiver self — concrete type comes from impl.
-                            continue;
+                    match m.params.first() {
+                        Some(p) if is_bare_self(p) => {}
+                        _ => {
+                            return Err(TypeError::InvalidTraitMethodReceiver {
+                                trait_name: t.name.clone(),
+                                method: m.name.clone(),
+                                span: m.span,
+                            });
                         }
+                    }
+                    for p in &m.params[1..] {
                         self.resolve_type(&p.ty, p.span)?;
                         if matches!(p.ty, Type::Array { .. }) {
                             return Err(TypeError::ArrayInSignature(p.span));
@@ -526,6 +564,9 @@ impl TypeCk {
                     if !impl_methods.insert(m.name.clone()) {
                         return Err(TypeError::Duplicate(m.name.clone(), m.span));
                     }
+                    if builtins::is_builtin(&m.name) || builtins::is_special_form(&m.name) {
+                        return Err(TypeError::TraitMethodNameCollision(m.name.clone(), m.span));
+                    }
                     let Some(tsig) = trait_def.methods.iter().find(|t| t.name == m.name) else {
                         return Err(TypeError::MethodNotInTrait(
                             m.name.clone(),
@@ -548,12 +589,19 @@ impl TypeCk {
                             span: m.span,
                         });
                     }
-                    // Fill self / first param type from `for T`.
-                    if let Some(first) = m.params.first_mut() {
-                        if first.name == "self" {
-                            first.ty = ib.for_ty.clone();
-                        }
+                    // Fill self / first param type from `for T` after validating
+                    // that the impl method takes a bare `self` receiver.
+                    let first_is_bare_self = m.params.first().map(is_bare_self).unwrap_or(false);
+                    if !first_is_bare_self {
+                        let span = m.params.first().map(|p| p.span).unwrap_or(m.span);
+                        return Err(TypeError::InvalidImplMethodReceiver {
+                            trait_name: ib.trait_name.clone(),
+                            method: m.name.clone(),
+                            ty: ib.for_ty.clone(),
+                            span,
+                        });
                     }
+                    m.params[0].ty = ib.for_ty.clone();
                     for (i, p) in m.params.iter().enumerate() {
                         if i == 0 && p.name == "self" {
                             continue;
@@ -586,6 +634,17 @@ impl TypeCk {
                         ret: m.ret.clone(),
                     };
                     self.fns.insert(mangled, sig);
+                }
+
+                for tsig in &trait_def.methods {
+                    if !impl_methods.contains(&tsig.name) {
+                        return Err(TypeError::MissingImplMethod {
+                            trait_name: ib.trait_name.clone(),
+                            method: tsig.name.clone(),
+                            ty: ib.for_ty.clone(),
+                            span: ib.span,
+                        });
+                    }
                 }
             }
         }
@@ -1165,76 +1224,51 @@ impl TypeCk {
         }
 
         // builtins first
-        match callee.as_str() {
-            "borrow" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
-                let s = args[0].span;
-                if !matches!(args[0].kind, ExprKind::Var(_)) {
-                    return Err(TypeError::BadOperand {
-                        op: callee.clone(),
-                        ty: Type::Unit,
-                        span: s,
-                    });
-                }
-                let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
-                match at {
-                    Type::Named(_) => Ok(Type::Ref(Box::new(at))),
-                    other => Err(TypeError::BadOperand {
-                        op: callee.clone(),
-                        ty: other,
-                        span: s,
-                    }),
-                }
+        if let Some(builtin) = builtins::lookup(callee.as_str()) {
+            if !builtin.arity.accepts(args.len()) {
+                return Err(TypeError::Arity {
+                    name: callee.clone(),
+                    expected: builtin.arity.expected(),
+                    got: args.len(),
+                    span: call_span,
+                });
             }
-            "/" | "mod" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
-                self.check_numeric_args(callee, args, env)
-            }
-            "+" | "*" => {
-                if args.is_empty() {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: 0,
-                        span: call_span,
-                    });
-                }
-                self.check_numeric_args(callee, args, env)
-            }
-            "-" => {
-                if args.is_empty() {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: 0,
-                        span: call_span,
-                    });
-                }
-                self.check_numeric_args(callee, args, env)
-            }
-            "<" | "<=" | ">" | ">=" | "=" | "!=" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            return self.check_builtin_call(callee, builtin, args, env);
+        }
+        if self.generic_fns.contains_key(callee.as_str()) {
+            return self.check_generic_call(callee, args, env, call_span);
+        }
+        let sig = self
+            .fns
+            .get(callee.as_str())
+            .cloned()
+            .ok_or_else(|| TypeError::UndefinedFn(callee.clone(), call_span))?;
+        if sig.params.len() != args.len() {
+            return Err(TypeError::Arity {
+                name: callee.clone(),
+                expected: sig.params.len(),
+                got: args.len(),
+                span: call_span,
+            });
+        }
+        for (param_ty, arg) in sig.params.iter().zip(args.iter_mut()) {
+            let s = arg.span;
+            let at = self.check_expr(arg, env, UseMode::Move)?;
+            expect_arg(param_ty, &at, s)?;
+        }
+        Ok(sig.ret.clone())
+    }
+
+    fn check_builtin_call(
+        &mut self,
+        callee: &str,
+        builtin: &Builtin,
+        args: &mut [Expr],
+        env: &mut Env,
+    ) -> Result<Type, TypeError> {
+        match builtin.operands {
+            Operands::Numeric => self.check_numeric_args(callee, args, env),
+            Operands::OrderedCmp | Operands::EqualityCmp => {
                 let a_span = args[0].span;
                 let a = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 let b_span = args[1].span;
@@ -1246,24 +1280,19 @@ impl TypeCk {
                         span: b_span,
                     });
                 }
-                if !(is_numeric(&a) || a == Type::Bool) {
+                let is_eq = matches!(builtin.operands, Operands::EqualityCmp);
+                let allowed =
+                    is_numeric(&a) || a == Type::Bool || (is_eq && a == Type::Str);
+                if !allowed {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: a,
                         span: a_span,
                     });
                 }
                 Ok(Type::Bool)
             }
-            "and" | "or" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::Bool => {
                 for a in args.iter_mut() {
                     let s = a.span;
                     let t = self.check_expr(a, env, UseMode::Move)?;
@@ -1271,29 +1300,13 @@ impl TypeCk {
                 }
                 Ok(Type::Bool)
             }
-            "not" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::UnaryBool => {
                 let s = args[0].span;
                 let t = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 expect(&Type::Bool, &t, s)?;
                 Ok(Type::Bool)
             }
-            "print" | "println" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::Print => {
                 let s = args[0].span;
                 let t = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 match t {
@@ -1301,21 +1314,13 @@ impl TypeCk {
                         Ok(Type::Unit)
                     }
                     other => Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: other,
                         span: s,
                     }),
                 }
             }
-            "str-concat" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::StrConcat => {
                 for a in args.iter_mut() {
                     let s = a.span;
                     let t = self.check_expr(a, env, UseMode::Move)?;
@@ -1323,34 +1328,18 @@ impl TypeCk {
                 }
                 Ok(Type::Str)
             }
-            "str-len" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::StrLen => {
                 let s = args[0].span;
                 let t = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 expect(&Type::Str, &t, s)?;
                 Ok(Type::I32)
             }
-            "aget" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::ArrayGet => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 let Type::Array { elem, .. } = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
@@ -1360,20 +1349,12 @@ impl TypeCk {
                 expect(&Type::I32, &it, i_span)?;
                 Ok(*elem)
             }
-            "aset!" => {
-                if args.len() != 3 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 3,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::ArraySet => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 let Type::Array { elem, .. } = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
@@ -1386,61 +1367,37 @@ impl TypeCk {
                 expect(&elem, &vt, v_span)?;
                 Ok(Type::Unit)
             }
-            "alen" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::ArrayLen => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 if !matches!(at, Type::Array { .. }) {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 }
                 Ok(Type::I32)
             }
-            "unbox" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::Unbox => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 let Type::Box(inner) = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 };
                 Ok(*inner)
             }
-            "vpush!" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::VecPush => {
                 let a_span = args[0].span;
                 // Mutate in place: borrow the local Vec (Ref mode).
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 let Type::Vec { elem } = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
@@ -1450,20 +1407,12 @@ impl TypeCk {
                 expect(&elem, &vt, v_span)?;
                 Ok(Type::Unit)
             }
-            "vget" => {
-                if args.len() != 2 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 2,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::VecGet => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 let Type::Vec { elem } = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
@@ -1473,35 +1422,19 @@ impl TypeCk {
                 expect(&Type::I32, &it, i_span)?;
                 Ok(*elem)
             }
-            "vlen" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::VecLen => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 if !matches!(at, Type::Vec { .. }) {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 }
                 Ok(Type::I32)
             }
-            "rc" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::RcNew => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Move)?;
                 if matches!(
@@ -1509,67 +1442,43 @@ impl TypeCk {
                     Type::Unit | Type::Array { .. } | Type::Ref(_) | Type::Weak(_)
                 ) {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 }
                 Ok(Type::Rc(Box::new(at)))
             }
-            "rc-clone" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::RcClone => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 let Type::Rc(_) = &at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 };
                 Ok(at)
             }
-            "downgrade" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::RcDowngrade => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 let Type::Rc(inner) = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 };
                 Ok(Type::Weak(inner))
             }
-            "upgrade" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::RcUpgrade => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 let Type::Weak(inner) = at else {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
@@ -1577,49 +1486,36 @@ impl TypeCk {
                 // May be null at runtime; type is still `(Rc T)`.
                 Ok(Type::Rc(inner))
             }
-            "rc-is-null" => {
-                if args.len() != 1 {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: 1,
-                        got: args.len(),
-                        span: call_span,
-                    });
-                }
+            Operands::RcIsNull => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 if !matches!(at, Type::Rc(_)) {
                     return Err(TypeError::BadOperand {
-                        op: callee.clone(),
+                        op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 }
                 Ok(Type::Bool)
             }
-            _ => {
-                if self.generic_fns.contains_key(callee.as_str()) {
-                    return self.check_generic_call(callee, args, env, call_span);
-                }
-                let sig = self
-                    .fns
-                    .get(callee.as_str())
-                    .cloned()
-                    .ok_or_else(|| TypeError::UndefinedFn(callee.clone(), call_span))?;
-                if sig.params.len() != args.len() {
-                    return Err(TypeError::Arity {
-                        name: callee.clone(),
-                        expected: sig.params.len(),
-                        got: args.len(),
-                        span: call_span,
+            Operands::Borrow => {
+                let s = args[0].span;
+                if !matches!(args[0].kind, ExprKind::Var(_)) {
+                    return Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: Type::Unit,
+                        span: s,
                     });
                 }
-                for (param_ty, arg) in sig.params.iter().zip(args.iter_mut()) {
-                    let s = arg.span;
-                    let at = self.check_expr(arg, env, UseMode::Move)?;
-                    expect_arg(param_ty, &at, s)?;
+                let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
+                match at {
+                    Type::Named(_) => Ok(Type::Ref(Box::new(at))),
+                    other => Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: other,
+                        span: s,
+                    }),
                 }
-                Ok(sig.ret.clone())
             }
         }
     }
@@ -1922,5 +1818,171 @@ fn expect(expected: &Type, found: &Type, span: Span) -> Result<(), TypeError> {
             found: found.clone(),
             span,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    fn check_src(src: &str) -> Result<(), TypeError> {
+        let mut prog = parser::parse(src).expect("parse");
+        TypeCk::new().check(&mut prog)
+    }
+
+    #[test]
+    fn str_equality_is_allowed_but_ordering_is_not() {
+        for op in ["=", "!="] {
+            let src = format!(r#"(defn main [] -> i32 (if ({op} "a" "b") 0 1))"#);
+            assert!(check_src(&src).is_ok(), "op {op} should be allowed");
+        }
+        for op in ["<", "<=", ">", ">="] {
+            let src = format!(r#"(defn main [] -> i32 (if ({op} "a" "b") 0 1))"#);
+            let err = check_src(&src).expect_err("ordering on str should be rejected");
+            assert!(
+                matches!(err, TypeError::BadOperand { .. }),
+                "op {op}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trait_with_complete_impl_passes() {
+        let src = r#"
+(trait Show
+  (show [self] -> str))
+(impl Show for i32
+  (show [self] -> str "i32"))
+(defn main [] -> i32
+  (do (println (show 1)) 0))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn trait_impl_missing_method_is_rejected() {
+        let src = r#"
+(trait Show
+  (show [self] -> str)
+  (debug [self] -> str))
+(impl Show for i32
+  (show [self] -> str "i32"))
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(src).expect_err("missing impl method should be rejected");
+        match err {
+            TypeError::MissingImplMethod {
+                trait_name,
+                method,
+                ty,
+                ..
+            } => {
+                assert_eq!(trait_name, "Show");
+                assert_eq!(method, "debug");
+                assert_eq!(ty, Type::I32);
+            }
+            other => panic!("expected MissingImplMethod, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trait_methods_require_bare_self_receiver() {
+        for src in [
+            r#"(trait Show (show [x: i32] -> str)) (defn main [] -> i32 0)"#,
+            r#"(trait Show (show [] -> str)) (defn main [] -> i32 0)"#,
+        ] {
+            let err = check_src(src).expect_err("non-bare-self trait receiver should be rejected");
+            match err {
+                TypeError::InvalidTraitMethodReceiver { trait_name, method, .. } => {
+                    assert_eq!(trait_name, "Show");
+                    assert_eq!(method, "show");
+                }
+                other => panic!("expected InvalidTraitMethodReceiver, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn typed_self_is_rejected_in_trait_and_impl() {
+        let trait_src = r#"
+(trait Show
+  (show [self: i32] -> str))
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(trait_src).expect_err("typed self in trait should be rejected");
+        assert!(
+            matches!(&err, TypeError::InvalidTraitMethodReceiver { method, .. } if method.as_str() == "show"),
+            "unexpected error {err:?}"
+        );
+
+        for src in [
+            r#"
+(trait Show
+  (show [self] -> str))
+(impl Show for i32
+  (show [self: i32] -> str "i32"))
+(defn main [] -> i32 0)
+"#,
+            r#"
+(trait Show
+  (show [self] -> str))
+(impl Show for i32
+  (show [x: i32] -> str "i32"))
+(defn main [] -> i32 0)
+"#,
+        ] {
+            let err = check_src(src).expect_err("non-bare-self impl receiver should be rejected");
+            match err {
+                TypeError::InvalidImplMethodReceiver {
+                    trait_name, method, ty, ..
+                } => {
+                    assert_eq!(trait_name, "Show");
+                    assert_eq!(method, "show");
+                    assert_eq!(ty, Type::I32);
+                }
+                other => panic!("expected InvalidImplMethodReceiver, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trait_method_name_cannot_collide_with_builtin_or_special_form() {
+        for (src, method) in [
+            (
+                r#"(trait Bad (println [self] -> str)) (defn main [] -> i32 0)"#,
+                "println",
+            ),
+            (
+                r#"(trait Bad (if [self] -> str)) (defn main [] -> i32 0)"#,
+                "if",
+            ),
+        ] {
+            let err = check_src(src).expect_err("colliding trait method should be rejected");
+            match err {
+                TypeError::TraitMethodNameCollision(name, _) => assert_eq!(name, method),
+                other => panic!("expected TraitMethodNameCollision, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn extra_impl_method_is_still_rejected() {
+        let src = r#"
+(trait Show
+  (show [self] -> str))
+(impl Show for i32
+  (show [self] -> str "i32")
+  (extra [self] -> str "no"))
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(src).expect_err("extra impl method should be rejected");
+        match err {
+            TypeError::MethodNotInTrait(method, trait_name, _) => {
+                assert_eq!(method, "extra");
+                assert_eq!(trait_name, "Show");
+            }
+            other => panic!("expected MethodNotInTrait, got {other:?}"),
+        }
     }
 }

@@ -1,4 +1,5 @@
 mod ast;
+mod builtins;
 mod codegen;
 mod diagnostic;
 mod lexer;
