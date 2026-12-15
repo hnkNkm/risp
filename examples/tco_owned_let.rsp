@@ -1,0 +1,50 @@
+; Owned let bindings inside a self-TCO loop must be dropped once and zeroed
+; so the next iteration's store does not drop the freed value again.
+;;! stdout: ok: tco-owned
+;;! exit: 0
+
+(defn sum-vec [n: i32, acc: i32] -> i32
+  (if (<= n 0)
+    acc
+    (let [v: (Vec i32) (vec i32)]
+      (do
+        (vpush! v n)
+        (sum-vec (- n 1) (+ acc (vget v 0)))))))
+
+(defn count-str [n: i32, acc: i32] -> i32
+  (if (<= n 0)
+    acc
+    (let [s: str (str-concat "a" "b")]
+      (count-str (- n 1) (+ acc (str-len s))))))
+
+(defn count-rc [n: i32, acc: i32] -> i32
+  (if (<= n 0)
+    acc
+    (let [r: (Rc i32) (rc n)]
+      (count-rc (- n 1) (+ acc (if (rc-is-null r) 0 1))))))
+
+; Parameter shadowed by an owned let in a TCO loop.
+(defn shadow-str [s: str, n: i32] -> i32
+  (if (<= n 0)
+    (str-len s)
+    (let [s: str (str-concat "xy" "z")]
+      (shadow-str s (- n 1)))))
+
+; Owned local in a non-recursive tail let.
+(defn vec-len-tail [n: i32] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v n)
+      (vlen v))))
+
+(defn main [] -> i32
+  (if (and (= (sum-vec 100 0) 5050)
+           (= (count-str 20 0) 40))
+    (if (and (= (count-rc 10 0) 10)
+             (= (shadow-str "abcdef" 0) 6))
+      (if (and (= (shadow-str "abcdef" 50) 3)
+               (= (vec-len-tail 7) 1))
+        (do (println "ok: tco-owned") 0)
+        (do (println "FAIL: tco-owned") 1))
+      (do (println "FAIL: tco-owned") 1))
+    (do (println "FAIL: tco-owned") 1)))

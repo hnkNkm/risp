@@ -1,0 +1,38 @@
+; Tail-position let/if scoping, shadowed parameters, and normal let tail values.
+;;! stdout: ok: tco-let-shadow
+;;! exit: 0
+
+; A let shadowing a parameter inside one tail-if branch must not leak into the other.
+(defn pick [x: i32, c: bool] -> i32
+  (if c (let [x: i32 7] x) x))
+
+; Outer let binding must stay in scope after a TCO branch is emitted.
+(defn wrap [n: i32] -> i32
+  (let [m: i32 (+ n 1)]
+    (if (= n 0) (wrap 1) m)))
+
+; Parameter shadowed by a tail let while looping via TCO.
+(defn shadow-param [x: i32, n: i32] -> i32
+  (if (<= n 0)
+    x
+    (let [x: i32 (+ x 100)]
+      (shadow-param x (- n 1)))))
+
+; Plain tail let value.
+(defn tail-let-value [n: i32] -> i32
+  (let [m: i32 (+ n 1)]
+    m))
+
+(defn main [] -> i32
+  (if (and (= (pick 1 false) 1)
+           (= (pick 1 true) 7))
+    (if (and (= (+ (pick 42 true) (pick 42 false)) 49)
+             (= (wrap 0) 2))
+      (if (and (= (wrap 5) 6)
+               (= (shadow-param 1 3) 301))
+        (if (= (tail-let-value 41) 42)
+          (do (println "ok: tco-let-shadow") 0)
+          (do (println "FAIL: tco-let-shadow") 1))
+        (do (println "FAIL: tco-let-shadow") 1))
+      (do (println "FAIL: tco-let-shadow") 1))
+    (do (println "FAIL: tco-let-shadow") 1)))
