@@ -319,6 +319,12 @@ pub const SPECIAL_FORMS: &[&str] = &[
     "import",
 ];
 
+/// Type keywords and type-constructor heads recognized by the parser.
+pub const TYPE_KEYWORDS: &[&str] = &[
+    "i32", "i64", "f32", "f64", "bool", "str", "unit", "Array", "Vec", "Box", "Rc", "Weak",
+    "Ref",
+];
+
 pub fn lookup(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
@@ -329,6 +335,20 @@ pub fn is_builtin(name: &str) -> bool {
 
 pub fn is_special_form(name: &str) -> bool {
     SPECIAL_FORMS.contains(&name)
+}
+
+pub fn is_type_keyword(name: &str) -> bool {
+    TYPE_KEYWORDS.contains(&name)
+}
+
+/// Internal prefixes used by codegen/runtime symbols, drop glue, and gensyms.
+pub fn is_internal_name(name: &str) -> bool {
+    name.starts_with("__") || name.starts_with("risp_")
+}
+
+/// True for names that user definitions must not collide with.
+pub fn is_reserved_name(name: &str) -> bool {
+    is_builtin(name) || is_special_form(name) || is_type_keyword(name) || is_internal_name(name)
 }
 
 #[cfg(test)]

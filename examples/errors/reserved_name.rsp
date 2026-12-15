@@ -1,0 +1,8 @@
+; User definition collides with a codegen/runtime-reserved prefix.
+;;! error_at: 5:1
+;;! error_contains: reserved
+
+(defn __puts [x: i32] -> i32
+  x)
+
+(defn main [] -> i32 0)

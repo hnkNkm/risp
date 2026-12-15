@@ -1,0 +1,8 @@
+; `unit` is not allowed as a value parameter type.
+;;! error_at: 5:12
+;;! error_contains: cannot be used as a parameter type
+
+(defn bad [x: unit] -> i32
+  0)
+
+(defn main [] -> i32 0)

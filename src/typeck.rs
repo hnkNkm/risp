@@ -30,6 +30,10 @@ pub enum TypeError {
     BadCast { from: Type, to: Type, span: Span },
     #[error("duplicate definition of {0:?}")]
     Duplicate(String, Span),
+    #[error("name {0:?} is reserved and cannot be used as a definition")]
+    ReservedName(String, Span),
+    #[error("duplicate parameter name {0:?}")]
+    DuplicateParam(String, Span),
     #[error("const initializer must be a literal")]
     ConstNotLiteral(Span),
     #[error("cannot assign to constant {0:?}")]
@@ -40,6 +44,8 @@ pub enum TypeError {
     BadAdtField(Type, Span),
     #[error("arrays cannot be used as function parameters or return types yet")]
     ArrayInSignature(Span),
+    #[error("`unit` cannot be used as {what}")]
+    InvalidUnitPosition { what: &'static str, span: Span },
     #[error("unknown field {0:?} on type {1}")]
     UnknownField(String, Type, Span),
     #[error("field access requires a struct, found {0}")]
@@ -120,6 +126,8 @@ pub enum TypeError {
     CannotReturnRef(Span),
     #[error("cannot move out of a reference")]
     MoveOutOfRef(Span),
+    #[error("main must have signature [] -> i32, found {found}")]
+    InvalidMainSignature { found: String, span: Span },
     #[error("missing main function")]
     NoMain,
 }
@@ -137,11 +145,14 @@ impl TypeError {
             | TypeError::IntLitOverflow(_, s)
             | TypeError::BadCast { span: s, .. }
             | TypeError::Duplicate(_, s)
+            | TypeError::ReservedName(_, s)
+            | TypeError::DuplicateParam(_, s)
             | TypeError::ConstNotLiteral(s)
             | TypeError::AssignConst(_, s)
             | TypeError::BadArrayElem(_, s)
             | TypeError::BadAdtField(_, s)
             | TypeError::ArrayInSignature(s)
+            | TypeError::InvalidUnitPosition { span: s, .. }
             | TypeError::UnknownField(_, _, s)
             | TypeError::FieldOnNonStruct(_, s)
             | TypeError::MatchNonEnum(_, s)
@@ -169,7 +180,8 @@ impl TypeError {
             | TypeError::InferTypeParam(_, s)
             | TypeError::UseAfterMove(_, s)
             | TypeError::CannotReturnRef(s)
-            | TypeError::MoveOutOfRef(s) => Some(*s),
+            | TypeError::MoveOutOfRef(s)
+            | TypeError::InvalidMainSignature { span: s, .. } => Some(*s),
             TypeError::NoMain => None,
         }
     }
@@ -248,6 +260,45 @@ fn is_bare_self(param: &Param) -> bool {
 fn reject_ref_return(ty: &Type, span: Span) -> Result<(), TypeError> {
     if matches!(ty, Type::Ref(_)) {
         Err(TypeError::CannotReturnRef(span))
+    } else {
+        Ok(())
+    }
+}
+
+fn contains_unit(ty: &Type) -> bool {
+    match ty {
+        Type::Unit => true,
+        Type::Array { elem, .. }
+        | Type::Ref(elem)
+        | Type::Box(elem)
+        | Type::Vec { elem }
+        | Type::Rc(elem)
+        | Type::Weak(elem) => contains_unit(elem),
+        _ => false,
+    }
+}
+
+fn reject_unit_value_type(ty: &Type, span: Span, what: &'static str) -> Result<(), TypeError> {
+    if contains_unit(ty) {
+        Err(TypeError::InvalidUnitPosition { what, span })
+    } else {
+        Ok(())
+    }
+}
+
+fn check_duplicate_params(params: &[Param]) -> Result<(), TypeError> {
+    let mut seen = HashSet::new();
+    for p in params {
+        if !seen.insert(p.name.as_str()) {
+            return Err(TypeError::DuplicateParam(p.name.clone(), p.span));
+        }
+    }
+    Ok(())
+}
+
+fn check_reserved_name(name: &str, span: Span) -> Result<(), TypeError> {
+    if builtins::is_reserved_name(name) {
+        Err(TypeError::ReservedName(name.to_string(), span))
     } else {
         Ok(())
     }
@@ -357,17 +408,31 @@ impl TypeCk {
         self.mono_cache.clear();
         self.mono_fns.clear();
 
-        // Collect type definitions first.
-        // Insert names before validating fields/payloads so recursive
-        // `(Box SelfName)` / `(Rc SelfName)` forward references resolve.
+        // Pass 1: register all struct/enum type names first so fields and
+        // payloads can reference types declared later in the file (directly
+        // behind allowed wrappers such as `Box`/`Rc`/`Weak`, or recursively).
         for it in &prog.items {
             match it {
                 TopLevel::Struct(s) => {
                     self.register_name(&s.name, s.span)?;
+                    self.structs.insert(s.name.clone(), s.clone());
+                }
+                TopLevel::Enum(e) => {
+                    self.register_name(&e.name, e.span)?;
+                    self.enums.insert(e.name.clone(), e.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: validate fields/payloads and register enum variants now that
+        // every declared type name is visible.
+        for it in &prog.items {
+            match it {
+                TopLevel::Struct(s) => {
                     if s.fields.is_empty() {
                         return Err(TypeError::EmptyStruct(s.name.clone(), s.span));
                     }
-                    self.structs.insert(s.name.clone(), s.clone());
                     let mut seen = HashSet::new();
                     for f in &s.fields {
                         if !seen.insert(f.name.clone()) {
@@ -380,11 +445,9 @@ impl TypeCk {
                     }
                 }
                 TopLevel::Enum(e) => {
-                    self.register_name(&e.name, e.span)?;
                     if e.variants.is_empty() {
                         return Err(TypeError::EmptyEnum(e.name.clone(), e.span));
                     }
-                    self.enums.insert(e.name.clone(), e.clone());
                     let mut seen = HashSet::new();
                     for (i, v) in e.variants.iter().enumerate() {
                         if !seen.insert(v.name.clone()) {
@@ -427,6 +490,7 @@ impl TypeCk {
                         return Err(TypeError::AmbiguousTraitMethod(m.name.clone(), m.span));
                     }
                     self.register_name(&m.name, m.span)?;
+                    check_duplicate_params(&m.params)?;
                     match m.params.first() {
                         Some(p) if is_bare_self(p) => {}
                         _ => {
@@ -442,6 +506,7 @@ impl TypeCk {
                         if matches!(p.ty, Type::Array { .. }) {
                             return Err(TypeError::ArrayInSignature(p.span));
                         }
+                        reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                     }
                     self.resolve_type(&m.ret, m.span)?;
                     if matches!(m.ret, Type::Array { .. }) {
@@ -459,11 +524,13 @@ impl TypeCk {
             match it {
                 TopLevel::Function(f) => {
                     self.register_name(&f.name, f.span)?;
+                    check_duplicate_params(&f.params)?;
                     for p in &f.params {
                         self.resolve_type(&p.ty, p.span)?;
                         if matches!(p.ty, Type::Array { .. }) {
                             return Err(TypeError::ArrayInSignature(p.span));
                         }
+                        reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                     }
                     self.resolve_type(&f.ret, f.span)?;
                     if matches!(f.ret, Type::Array { .. }) {
@@ -489,11 +556,13 @@ impl TypeCk {
                             }
                         }
                     }
+                    check_duplicate_params(&g.params)?;
                     for p in &g.params {
                         self.resolve_type_with_params(&p.ty, p.span, &tp_names)?;
                         if matches!(p.ty, Type::Array { .. }) {
                             return Err(TypeError::ArrayInSignature(p.span));
                         }
+                        reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                     }
                     self.resolve_type_with_params(&g.ret, g.span, &tp_names)?;
                     if matches!(g.ret, Type::Array { .. }) {
@@ -507,8 +576,10 @@ impl TypeCk {
                         return Err(TypeError::BadExternAbi(e.abi.clone(), e.span));
                     }
                     self.register_name(&e.name, e.span)?;
+                    check_duplicate_params(&e.params)?;
                     for p in &e.params {
-                        if !Self::is_extern_type_ok(&p.ty) || matches!(p.ty, Type::Unit) {
+                        reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
+                        if !Self::is_extern_type_ok(&p.ty) {
                             return Err(TypeError::BadExternType(p.ty.clone(), p.span));
                         }
                         if matches!(p.ty, Type::Named(_)) {
@@ -550,6 +621,7 @@ impl TypeCk {
                     .cloned()
                     .ok_or_else(|| TypeError::UndefinedTrait(ib.trait_name.clone(), ib.span))?;
                 self.resolve_type(&ib.for_ty, ib.span)?;
+                reject_unit_value_type(&ib.for_ty, ib.span, "a trait impl target")?;
                 let key = (ib.trait_name.clone(), ib.for_ty.clone());
                 if !self.impls.insert(key) {
                     return Err(TypeError::DuplicateImpl {
@@ -567,6 +639,8 @@ impl TypeCk {
                     if builtins::is_builtin(&m.name) || builtins::is_special_form(&m.name) {
                         return Err(TypeError::TraitMethodNameCollision(m.name.clone(), m.span));
                     }
+                    check_reserved_name(&m.name, m.span)?;
+                    check_duplicate_params(&m.params)?;
                     let Some(tsig) = trait_def.methods.iter().find(|t| t.name == m.name) else {
                         return Err(TypeError::MethodNotInTrait(
                             m.name.clone(),
@@ -606,6 +680,7 @@ impl TypeCk {
                         if i == 0 && p.name == "self" {
                             continue;
                         }
+                        reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                         // Non-self params must match trait (after trait self is abstract).
                         let tp = &tsig.params[i];
                         if i > 0 || tp.name != "self" {
@@ -650,22 +725,48 @@ impl TypeCk {
         }
 
         // ensure main exists with signature `[] -> i32` (optional in REPL)
-        match self.fns.get("main") {
-            Some(sig) if sig.params.is_empty() && sig.ret == Type::I32 => {}
-            Some(_) => {
-                let main_span = prog
-                    .items
+        let main_def = prog.items.iter().find_map(|it| match it {
+            TopLevel::Function(f) if f.name == "main" => Some((
+                f.params
                     .iter()
-                    .find_map(|it| match it {
-                        TopLevel::Function(f) if f.name == "main" => Some(f.span),
-                        _ => None,
-                    })
-                    .unwrap_or_else(Span::dummy);
-                return Err(TypeError::Mismatch {
-                    expected: Type::I32,
-                    found: self.fns["main"].ret.clone(),
-                    span: main_span,
-                });
+                    .map(|p| format!("{}: {}", p.name, p.ty))
+                    .collect::<Vec<_>>(),
+                f.ret.clone(),
+                f.span,
+                false,
+            )),
+            TopLevel::GenericFunction(g) if g.name == "main" => Some((
+                g.params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty))
+                    .collect::<Vec<_>>(),
+                g.ret.clone(),
+                g.span,
+                true,
+            )),
+            TopLevel::Extern(e) if e.name == "main" => Some((
+                e.params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty))
+                    .collect::<Vec<_>>(),
+                e.ret.clone(),
+                e.span,
+                false,
+            )),
+            _ => None,
+        });
+        match main_def {
+            Some((params, ret, span, is_generic)) => {
+                if !is_generic && params.is_empty() && ret == Type::I32 {
+                    // valid `main`
+                } else {
+                    let found = if is_generic {
+                        format!("generic [{}] -> {}", params.join(", "), ret)
+                    } else {
+                        format!("[{}] -> {}", params.join(", "), ret)
+                    };
+                    return Err(TypeError::InvalidMainSignature { found, span });
+                }
             }
             None if require_main => return Err(TypeError::NoMain),
             None => {}
@@ -721,6 +822,7 @@ impl TypeCk {
     }
 
     fn register_name(&self, name: &str, span: Span) -> Result<(), TypeError> {
+        check_reserved_name(name, span)?;
         if self.fns.contains_key(name)
             || self.consts.contains_key(name)
             || self.structs.contains_key(name)
@@ -868,6 +970,7 @@ impl TypeCk {
                     .collect();
                 for b in bindings.iter_mut() {
                     self.resolve_type(&b.ty, b.span)?;
+                    reject_unit_value_type(&b.ty, b.span, "a local binding type")?;
                     let val_span = b.value.span;
                     let vt = self.check_expr(&mut b.value, env, UseMode::Move)?;
                     expect(&b.ty, &vt, val_span)?;
@@ -1135,42 +1238,22 @@ impl TypeCk {
         env: &mut Env,
         call_span: Span,
     ) -> Result<Type, TypeError> {
-        // Trait method: resolve impl by first arg type and rewrite callee to mangled name.
-        if let Some(trait_name) = self.trait_methods.get(callee).cloned() {
-            if args.is_empty() {
-                return Err(TypeError::TraitCallNoReceiver(call_span));
-            }
-            let recv_ty = self.check_expr(&mut args[0], env, UseMode::Move)?;
-            if !self.impls.contains(&(trait_name.clone(), recv_ty.clone())) {
-                return Err(TypeError::MissingImpl {
-                    trait_name,
-                    ty: recv_ty,
-                    span: call_span,
-                });
-            }
-            let mangled = mangle_method(&trait_name, &recv_ty, callee);
-            let sig = self
-                .fns
-                .get(&mangled)
-                .cloned()
-                .ok_or_else(|| TypeError::UndefinedFn(mangled.clone(), call_span))?;
-            if sig.params.len() != args.len() {
+        // Canonical call resolution order (mirrors Codegen::emit_call):
+        // builtin -> struct constructor -> enum variant constructor ->
+        // trait method -> generic function -> regular function.
+        // Reserved-name validation prevents user definitions from shadowing
+        // the earlier categories; trait calls are rewritten to mangled impl
+        // function names here.
+        if let Some(builtin) = builtins::lookup(callee.as_str()) {
+            if !builtin.arity.accepts(args.len()) {
                 return Err(TypeError::Arity {
                     name: callee.clone(),
-                    expected: sig.params.len(),
+                    expected: builtin.arity.expected(),
                     got: args.len(),
                     span: call_span,
                 });
             }
-            // Receiver already checked; remaining args against mangled sig.
-            expect_arg(&sig.params[0], &recv_ty, args[0].span)?;
-            for (param_ty, arg) in sig.params.iter().skip(1).zip(args.iter_mut().skip(1)) {
-                let s = arg.span;
-                let at = self.check_expr(arg, env, UseMode::Move)?;
-                expect_arg(param_ty, &at, s)?;
-            }
-            *callee = mangled;
-            return Ok(sig.ret.clone());
+            return self.check_builtin_call(callee, builtin, args, env);
         }
 
         // Struct constructor
@@ -1223,18 +1306,44 @@ impl TypeCk {
             return Ok(Type::Named(info.enum_name));
         }
 
-        // builtins first
-        if let Some(builtin) = builtins::lookup(callee.as_str()) {
-            if !builtin.arity.accepts(args.len()) {
+        // Trait method: resolve impl by first arg type and rewrite callee to mangled name.
+        if let Some(trait_name) = self.trait_methods.get(callee).cloned() {
+            if args.is_empty() {
+                return Err(TypeError::TraitCallNoReceiver(call_span));
+            }
+            let recv_ty = self.check_expr(&mut args[0], env, UseMode::Move)?;
+            if !self.impls.contains(&(trait_name.clone(), recv_ty.clone())) {
+                return Err(TypeError::MissingImpl {
+                    trait_name,
+                    ty: recv_ty,
+                    span: call_span,
+                });
+            }
+            let mangled = mangle_method(&trait_name, &recv_ty, callee);
+            let sig = self
+                .fns
+                .get(&mangled)
+                .cloned()
+                .ok_or_else(|| TypeError::UndefinedFn(mangled.clone(), call_span))?;
+            if sig.params.len() != args.len() {
                 return Err(TypeError::Arity {
                     name: callee.clone(),
-                    expected: builtin.arity.expected(),
+                    expected: sig.params.len(),
                     got: args.len(),
                     span: call_span,
                 });
             }
-            return self.check_builtin_call(callee, builtin, args, env);
+            // Receiver already checked; remaining args against mangled sig.
+            expect_arg(&sig.params[0], &recv_ty, args[0].span)?;
+            for (param_ty, arg) in sig.params.iter().skip(1).zip(args.iter_mut().skip(1)) {
+                let s = arg.span;
+                let at = self.check_expr(arg, env, UseMode::Move)?;
+                expect_arg(param_ty, &at, s)?;
+            }
+            *callee = mangled;
+            return Ok(sig.ret.clone());
         }
+
         if self.generic_fns.contains_key(callee.as_str()) {
             return self.check_generic_call(callee, args, env, call_span);
         }
@@ -1552,6 +1661,12 @@ impl TypeCk {
             let Some(ty) = subst.get(name).cloned() else {
                 return Err(TypeError::InferTypeParam(name.clone(), call_span));
             };
+            if contains_unit(&ty) {
+                return Err(TypeError::InvalidUnitPosition {
+                    what: "a generic type argument",
+                    span: call_span,
+                });
+            }
             if let Some(trait_name) = bound {
                 if !self.impls.contains(&(trait_name.clone(), ty.clone())) {
                     return Err(TypeError::MissingImpl {
@@ -1584,6 +1699,14 @@ impl TypeCk {
         type_args: &[Type],
         subst: &HashMap<String, Type>,
     ) -> Result<String, TypeError> {
+        for ty in type_args {
+            if contains_unit(ty) {
+                return Err(TypeError::InvalidUnitPosition {
+                    what: "a generic type argument",
+                    span: g.span,
+                });
+            }
+        }
         let key = (g.name.clone(), type_args.to_vec());
         if let Some(mangled) = self.mono_cache.get(&key) {
             return Ok(mangled.clone());
@@ -1599,6 +1722,9 @@ impl TypeCk {
                 span: p.span,
             })
             .collect();
+        for p in &params {
+            reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
+        }
         let ret = subst_type(&g.ret, subst);
         reject_ref_return(&ret, g.span)?;
         let mut body = g.body.clone();
@@ -1984,5 +2110,369 @@ mod tests {
             }
             other => panic!("expected MethodNotInTrait, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reserved_names_are_rejected_across_definition_kinds() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"(defn println [x: i32] -> i32 x) (defn main [] -> i32 0)"#,
+                "println",
+            ),
+            (
+                r#"(defn + [x: i32, y: i32] -> i32 x) (defn main [] -> i32 0)"#,
+                "+",
+            ),
+            (
+                r#"(defn __puts [x: i32] -> i32 x) (defn main [] -> i32 0)"#,
+                "__puts",
+            ),
+            (
+                r#"(defn risp_str_len [x: i32] -> i32 x) (defn main [] -> i32 0)"#,
+                "risp_str_len",
+            ),
+            (
+                r#"(defn Box [T] [x: T] -> T x) (defn main [] -> i32 0)"#,
+                "Box",
+            ),
+            (
+                r#"(def println: i32 1) (defn main [] -> i32 0)"#,
+                "println",
+            ),
+            (
+                r#"(struct println [x: i32]) (defn main [] -> i32 (println 1))"#,
+                "println",
+            ),
+            (
+                r#"(struct i32 [x: i32]) (defn main [] -> i32 0)"#,
+                "i32",
+            ),
+            (
+                r#"(enum if A) (defn main [] -> i32 0)"#,
+                "if",
+            ),
+            (
+                r#"(enum E println) (defn main [] -> i32 0)"#,
+                "println",
+            ),
+            (
+                r#"(extern "C" risp_foo [x: i32] -> i32) (defn main [] -> i32 0)"#,
+                "risp_foo",
+            ),
+            (
+                r#"(trait __Bad (show [self] -> str)) (defn main [] -> i32 0)"#,
+                "__Bad",
+            ),
+            (
+                r#"(trait Bad (__hidden [self] -> str)) (defn main [] -> i32 0)"#,
+                "__hidden",
+            ),
+            (
+                r#"
+(trait Show
+  (show [self] -> str))
+(impl Show for i32
+  (show [self] -> str "x")
+  (__extra [self] -> str "x"))
+(defn main [] -> i32 0)
+"#,
+                "__extra",
+            ),
+        ];
+        for (src, expected) in cases {
+            let err = check_src(src).expect_err("reserved definition name should be rejected");
+            match err {
+                TypeError::ReservedName(name, _) => {
+                    assert_eq!(&name, expected, "src: {src}");
+                }
+                other => panic!("expected ReservedName for {expected:?}, got {other:?}\nsrc: {src}"),
+            }
+        }
+    }
+
+    #[test]
+    fn non_reserved_and_qualified_names_are_allowed() {
+        let src = r#"
+(extern "C" abs [x: i32] -> i32)
+(defn math/add [x: i32, y: i32] -> i32 (+ x y))
+(struct Point [x: i32])
+(defn main [] -> i32
+  (math/add (abs (field (Point 1) x)) 2))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn struct_constructor_does_not_shadow_builtin() {
+        // The struct declaration itself is rejected; the call is never resolved as a ctor.
+        let err = check_src(
+            r#"(struct println [x: i32]) (defn main [] -> i32 (println 1))"#,
+        )
+        .expect_err("struct named like builtin must be rejected");
+        assert!(matches!(&err, TypeError::ReservedName(name, _) if name == "println"));
+    }
+
+    #[test]
+    fn unit_is_rejected_in_value_parameter_positions() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"(defn f [x: unit] -> i32 0) (defn main [] -> i32 0)"#,
+                "parameter",
+            ),
+            (
+                r#"(defn f [T] [x: unit] -> i32 0) (defn main [] -> i32 0)"#,
+                "parameter",
+            ),
+            (
+                r#"(extern "C" f [x: unit] -> i32) (defn main [] -> i32 0)"#,
+                "parameter",
+            ),
+            (
+                r#"(trait T (m [self, x: unit] -> i32)) (defn main [] -> i32 0)"#,
+                "parameter",
+            ),
+            (
+                r#"
+(trait T
+  (m [self, x: i32] -> i32))
+(impl T for i32
+  (m [self, x: unit] -> i32 0))
+(defn main [] -> i32 0)
+"#,
+                "parameter",
+            ),
+            (
+                r#"(defn f [x: (Box unit)] -> i32 0) (defn main [] -> i32 0)"#,
+                "parameter",
+            ),
+            (
+                r#"(trait T (m [self] -> i32)) (impl T for unit (m [self] -> i32 0)) (defn main [] -> i32 0)"#,
+                "impl target",
+            ),
+        ];
+        for (src, what_part) in cases {
+            let err = check_src(src).expect_err("unit value position should be rejected");
+            match err {
+                TypeError::InvalidUnitPosition { what, .. } => {
+                    assert!(what.contains(what_part), "what={what:?}, src: {src}");
+                }
+                other => panic!("expected InvalidUnitPosition, got {other:?}\nsrc: {src}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unit_remains_legal_as_return_and_expression_result() {
+        let src = r#"
+(enum E
+  A
+  B)
+(defn f [] -> unit (do))
+(defn g [c: bool] -> unit (if c (do) (do)))
+(defn h [e: E] -> unit
+  (match e
+    (A (do))
+    (B (do))))
+(defn main [] -> i32 0)
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn unit_let_binding_is_rejected() {
+        let src = r#"(defn main [] -> i32 (let [x: unit (do)] 0))"#;
+        let err = check_src(src).expect_err("unit local binding should be rejected");
+        assert!(
+            matches!(err, TypeError::InvalidUnitPosition { .. }),
+            "unexpected error {err:?}"
+        );
+    }
+
+    #[test]
+    fn generic_inference_rejects_unit_type_argument() {
+        for call in ["(id (do))", r#"(id (println "x"))"#] {
+            let src = format!(
+                r#"(defn id [T] [x: T] -> T x) (defn main [] -> i32 (do {call} 0))"#
+            );
+            let err = check_src(&src).expect_err("unit generic type arg should be rejected");
+            match err {
+                TypeError::InvalidUnitPosition { what, .. } => {
+                    assert!(what.contains("generic type argument"), "what={what:?}");
+                }
+                other => panic!("expected InvalidUnitPosition for {call}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_parameters_are_rejected() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"(defn f [x: i32, x: i32] -> i32 x) (defn main [] -> i32 0)"#,
+                "x",
+            ),
+            (
+                r#"(defn f [T] [x: T, x: T] -> T x) (defn main [] -> i32 0)"#,
+                "x",
+            ),
+            (
+                r#"(extern "C" f [x: i32, x: i32] -> i32) (defn main [] -> i32 0)"#,
+                "x",
+            ),
+            (
+                r#"(trait T (m [self, x: i32, x: i32] -> i32)) (defn main [] -> i32 0)"#,
+                "x",
+            ),
+            (
+                r#"(trait T (m [self, self: i32] -> i32)) (defn main [] -> i32 0)"#,
+                "self",
+            ),
+            (
+                r#"(trait T (m [self, self] -> i32)) (defn main [] -> i32 0)"#,
+                "self",
+            ),
+            (
+                r#"
+(trait T
+  (m [self] -> i32))
+(impl T for i32
+  (m [self, self] -> i32 0))
+(defn main [] -> i32 0)
+"#,
+                "self",
+            ),
+            (
+                r#"
+(trait T
+  (m [self, x: i32] -> i32))
+(impl T for i32
+  (m [self, x: i32, x: i32] -> i32 0))
+(defn main [] -> i32 0)
+"#,
+                "x",
+            ),
+            (
+                r#"
+(trait T
+  (m [self] -> i32))
+(impl T for i32
+  (m [self, self: i32] -> i32 0))
+(defn main [] -> i32 0)
+"#,
+                "self",
+            ),
+        ];
+        for (src, expected) in cases {
+            let err = check_src(src).expect_err("duplicate parameter should be rejected");
+            match err {
+                TypeError::DuplicateParam(name, _) => {
+                    assert_eq!(&name, expected, "src: {src}");
+                }
+                other => panic!(
+                    "expected DuplicateParam for {expected:?}, got {other:?}\nsrc: {src}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_let_shadowing_remains_allowed() {
+        let src = r#"(defn main [] -> i32 (let [x: i32 1, x: i32 (+ x 1)] x))"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn forward_type_references_are_resolved() {
+        for src in [
+            "(struct A [b: (Box B)]) (struct B [x: i32]) (defn main [] -> i32 0)",
+            "(struct A [b: (Box B)]) (struct B [a: (Box A)]) (defn main [] -> i32 0)",
+            "(struct A [b: (Rc B)]) (struct B [x: i32]) (defn main [] -> i32 0)",
+            "(enum E Wrap (Box S)) (struct S [x: i32]) (defn main [] -> i32 0)",
+            "(enum List Nil Cons (Box List)) (defn main [] -> i32 0)",
+        ] {
+            assert!(check_src(src).is_ok(), "src: {src}");
+        }
+    }
+
+    #[test]
+    fn forward_type_reference_validation_preserves_errors() {
+        let dup_struct = check_src(
+            "(struct A [x: i32]) (struct A [y: i32]) (defn main [] -> i32 0)",
+        )
+        .expect_err("duplicate struct name should be rejected");
+        assert!(
+            matches!(&dup_struct, TypeError::Duplicate(name, _) if name == "A"),
+            "unexpected error {dup_struct:?}"
+        );
+
+        let cross_dup = check_src("(struct A [x: i32]) (enum E A) (defn main [] -> i32 0)")
+            .expect_err("variant/type name collision should be rejected");
+        assert!(
+            matches!(&cross_dup, TypeError::Duplicate(name, _) if name == "A"),
+            "unexpected error {cross_dup:?}"
+        );
+
+        let unknown = check_src(
+            "(struct A [b: (Box Missing)]) (defn main [] -> i32 0)",
+        )
+        .expect_err("unknown forward type should be rejected");
+        assert!(
+            matches!(&unknown, TypeError::UndefinedType(name, _) if name == "Missing"),
+            "unexpected error {unknown:?}"
+        );
+
+        let direct_rec = check_src("(struct A [a: A]) (defn main [] -> i32 0)")
+            .expect_err("direct recursive layout should be rejected");
+        assert!(
+            matches!(&direct_rec, TypeError::BadAdtField(_, _)),
+            "unexpected error {direct_rec:?}"
+        );
+
+        let empty_enum = check_src("(enum E) (defn main [] -> i32 0)")
+            .expect_err("empty enum should still be rejected");
+        assert!(
+            matches!(&empty_enum, TypeError::EmptyEnum(name, _) if name == "E"),
+            "unexpected error {empty_enum:?}"
+        );
+    }
+
+    #[test]
+    fn main_signature_error_reports_actual_signature_and_span() {
+        let src = "(defn main [x: i32] -> i32 0)";
+        let mut prog = parser::parse(src).expect("parse");
+        let err = TypeCk::new()
+            .check_ex(&mut prog, true)
+            .expect_err("invalid main signature should be rejected");
+        match err {
+            TypeError::InvalidMainSignature { found, span } => {
+                assert_eq!(found, "[x: i32] -> i32");
+                assert_eq!(span.start, 0);
+                assert_eq!(span.end, src.len());
+            }
+            other => panic!("expected InvalidMainSignature, got {other:?}"),
+        }
+
+        let src = "(defn main [] -> i64 0)";
+        let mut prog = parser::parse(src).expect("parse");
+        let err = TypeCk::new()
+            .check_ex(&mut prog, true)
+            .expect_err("wrong main return should be rejected");
+        match err {
+            TypeError::InvalidMainSignature { found, span } => {
+                assert_eq!(found, "[] -> i64");
+                assert_eq!(span.start, 0);
+            }
+            other => panic!("expected InvalidMainSignature, got {other:?}"),
+        }
+
+        let no_main = check_src("(defn f [] -> i32 0)").expect_err("missing main should fail");
+        assert!(
+            matches!(&no_main, TypeError::NoMain),
+            "unexpected error {no_main:?}"
+        );
+
+        let mut prog = parser::parse("(defn f [] -> i32 0)").expect("parse");
+        assert!(TypeCk::new().check_ex(&mut prog, false).is_ok());
+        assert!(check_src("(defn main [] -> i32 0)").is_ok());
     }
 }
