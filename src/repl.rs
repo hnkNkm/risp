@@ -8,10 +8,46 @@ use crate::resolve;
 use crate::typeck::{self, TypeCk};
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
-use inkwell::execution_engine::JitFunction;
+use inkwell::execution_engine::{ExecutionEngine, JitFunction};
+use inkwell::module::Module;
+use inkwell::targets::{InitializationConfig, Target};
+use std::ffi::c_void;
 use std::io::{self, BufRead, Write};
 
 const REPL_MAIN: &str = "__risp_repl_main";
+
+// External symbols referenced by JIT-compiled code. Their addresses are mapped
+// into the ExecutionEngine by `map_runtime_symbols`; referencing them here also
+// forces the linker to retain the static runtime library symbols.
+unsafe extern "C" {
+    fn puts(s: *const i8) -> i32;
+    fn printf(format: *const i8, ...) -> i32;
+
+    fn risp_str_from_cstr(s: *const i8) -> *mut c_void;
+    fn risp_str_retain(s: *mut c_void) -> *mut c_void;
+    fn risp_str_release(s: *mut c_void);
+    fn risp_str_concat(a: *mut c_void, b: *mut c_void) -> *mut c_void;
+    fn risp_str_len(s: *mut c_void) -> i32;
+    fn risp_str_cstr(s: *mut c_void) -> *const i8;
+    fn risp_str_eq(a: *mut c_void, b: *mut c_void) -> i32;
+
+    fn risp_box_alloc(size: usize) -> *mut c_void;
+    fn risp_box_free(p: *mut c_void);
+
+    fn risp_vec_i32_new() -> *mut c_void;
+    fn risp_vec_i32_push(v: *mut c_void, x: i32);
+    fn risp_vec_i32_get(v: *mut c_void, idx: i32) -> i32;
+    fn risp_vec_i32_len(v: *mut c_void) -> i32;
+    fn risp_vec_i32_free(v: *mut c_void);
+
+    fn risp_rc_alloc(payload_size: usize) -> *mut c_void;
+    fn risp_rc_retain(payload: *mut c_void) -> *mut c_void;
+    fn risp_rc_release_strong(payload: *mut c_void) -> i32;
+    fn risp_rc_after_payload_drop(payload: *mut c_void);
+    fn risp_weak_from(payload: *mut c_void) -> *mut c_void;
+    fn risp_weak_upgrade(payload: *mut c_void) -> *mut c_void;
+    fn risp_weak_release(payload: *mut c_void);
+}
 
 pub fn run() -> Result<(), String> {
     println!("Risp REPL (JIT). Type :help for commands, :quit to exit.");
@@ -159,6 +195,7 @@ impl Session {
 
 /// JIT-compile `prog` and call `fn_name` (`[] -> i32`).
 fn jit_call(prog: &crate::ast::Program, tyck: &TypeCk, fn_name: &str) -> Result<i32, String> {
+    Target::initialize_native(&InitializationConfig::default()).map_err(plain)?;
     let context = Context::create();
     let mut cg = Codegen::new(&context, "risp_repl");
     cg.compile_program(prog, tyck).map_err(plain)?;
@@ -167,6 +204,7 @@ fn jit_call(prog: &crate::ast::Program, tyck: &TypeCk, fn_name: &str) -> Result<
     let ee = module
         .create_jit_execution_engine(OptimizationLevel::None)
         .map_err(|e| plain(e.to_string()))?;
+    map_runtime_symbols(&ee, &module);
 
     type ReplMainFn = unsafe extern "C" fn() -> i32;
     let f: JitFunction<ReplMainFn> = unsafe {
@@ -175,6 +213,48 @@ fn jit_call(prog: &crate::ast::Program, tyck: &TypeCk, fn_name: &str) -> Result<
     };
     let code = unsafe { f.call() };
     Ok(code)
+}
+
+/// Resolve the host-linked libc/runtime functions called by JIT-compiled IR.
+fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) {
+    let map = |name: &str, address: usize| {
+        if let Some(function) = module.get_function(name) {
+            ee.add_global_mapping(&function, address);
+        }
+    };
+    map("puts", puts as *const () as usize);
+    map("printf", printf as *const () as usize);
+
+    map("risp_str_from_cstr", risp_str_from_cstr as *const () as usize);
+    map("risp_str_retain", risp_str_retain as *const () as usize);
+    map("risp_str_release", risp_str_release as *const () as usize);
+    map("risp_str_concat", risp_str_concat as *const () as usize);
+    map("risp_str_len", risp_str_len as *const () as usize);
+    map("risp_str_cstr", risp_str_cstr as *const () as usize);
+    map("risp_str_eq", risp_str_eq as *const () as usize);
+
+    map("risp_box_alloc", risp_box_alloc as *const () as usize);
+    map("risp_box_free", risp_box_free as *const () as usize);
+
+    map("risp_vec_i32_new", risp_vec_i32_new as *const () as usize);
+    map("risp_vec_i32_push", risp_vec_i32_push as *const () as usize);
+    map("risp_vec_i32_get", risp_vec_i32_get as *const () as usize);
+    map("risp_vec_i32_len", risp_vec_i32_len as *const () as usize);
+    map("risp_vec_i32_free", risp_vec_i32_free as *const () as usize);
+
+    map("risp_rc_alloc", risp_rc_alloc as *const () as usize);
+    map("risp_rc_retain", risp_rc_retain as *const () as usize);
+    map(
+        "risp_rc_release_strong",
+        risp_rc_release_strong as *const () as usize,
+    );
+    map(
+        "risp_rc_after_payload_drop",
+        risp_rc_after_payload_drop as *const () as usize,
+    );
+    map("risp_weak_from", risp_weak_from as *const () as usize);
+    map("risp_weak_upgrade", risp_weak_upgrade as *const () as usize);
+    map("risp_weak_release", risp_weak_release as *const () as usize);
 }
 
 fn is_definition(src: &str) -> bool {

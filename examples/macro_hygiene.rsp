@@ -1,0 +1,32 @@
+; Macro-introduced binders are renamed so they cannot capture call-site names.
+;;! stdout: ok: macro hygiene
+;;! exit: 0
+
+(defmacro add-temp [v]
+  (let [x: i32 10] (+ x v)))
+
+(defmacro shadow-param [x]
+  (let [x: i32 (+ x 1)] x))
+
+(defmacro choose [cond then else]
+  (if cond then else))
+
+(enum Opt
+  None
+  Some i32)
+
+(defmacro unwrap-default [e d]
+  (match e
+    (Some x (+ x d))
+    (None d)))
+
+(defn main [] -> i32
+  (let [x: i32 2,
+        o: Opt (Some 40),
+        s: i32 (shadow-param x)]
+    (if (and (= (add-temp x) 12)
+             (and (= s 3)
+                  (and (= (unwrap-default o 2) 42)
+                       (= (choose false 0 7) 7))))
+      (do (println "ok: macro hygiene") 0)
+      (do (println "FAIL: macro hygiene") 1))))

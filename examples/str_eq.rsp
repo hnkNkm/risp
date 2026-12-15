@@ -1,0 +1,34 @@
+; String equality compares contents, not pointers.
+;;! stdout: equal
+;;! stdout: neq
+;;! stdout: utf8-eq
+;;! stdout: empty-eq
+;;! stdout: same-len-neq
+;;! stdout: true
+;;! exit: 0
+
+(defn main [] -> i32
+  (let [a: str "hello"
+        b: str (str-concat "hel" "lo")
+        c: str "hello!"
+        d: str ""
+        e: str (str-concat "" "")
+        f: str "こんにちは"]
+    (do
+      (if (= a b)
+        (println "equal")
+        (println "FAIL equal"))
+      (if (!= a c)
+        (println "neq")
+        (println "FAIL neq"))
+      (if (= f "こんにちは")
+        (println "utf8-eq")
+        (println "FAIL utf8-eq"))
+      (if (= d e)
+        (println "empty-eq")
+        (println "FAIL empty-eq"))
+      (if (= "cat" "car")
+        (println "FAIL same-len")
+        (println "same-len-neq"))
+      (println (if (= a b) true false))
+      0)))

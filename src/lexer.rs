@@ -49,6 +49,8 @@ pub enum LexError {
     InvalidEscape(char, usize),
     #[error("invalid number literal {0:?}")]
     InvalidNumber(String, usize),
+    #[error("type suffix {0:?} does not match literal kind")]
+    SuffixMismatch(String, usize),
 }
 
 impl LexError {
@@ -57,7 +59,8 @@ impl LexError {
             LexError::UnexpectedChar(_, b)
             | LexError::UnterminatedString(b)
             | LexError::InvalidEscape(_, b)
-            | LexError::InvalidNumber(_, b) => *b,
+            | LexError::InvalidNumber(_, b)
+            | LexError::SuffixMismatch(_, b) => *b,
         }
     }
 }
@@ -67,8 +70,8 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, LexError> {
     let mut i = 0;
     let mut out = Vec::new();
 
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    while i < src.len() {
+        let c = src[i..].chars().next().unwrap();
 
         // whitespace
         if c.is_ascii_whitespace() {
@@ -112,7 +115,7 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, LexError> {
                 i += 1;
             }
             '"' => {
-                let (s, end) = lex_string(bytes, i)?;
+                let (s, end) = lex_string(src, i)?;
                 out.push(Spanned { tok: Token::Str(s), span: Span::new(start, end) });
                 i = end;
             }
@@ -179,9 +182,9 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(Token, usize), LexError> {
     while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
         i += 1;
     }
-    let mut is_float = false;
+    let mut had_frac = false;
     if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit() {
-        is_float = true;
+        had_frac = true;
         i += 1;
         while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
             i += 1;
@@ -189,23 +192,50 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(Token, usize), LexError> {
     }
 
     let num_end = i;
-    // optional suffix: i32, i64, f32, f64
+    // optional suffix: i32, i64, f32, f64. A suffix must match the literal
+    // kind: a float may not take an int suffix (e.g. `12.5i32`) and an int
+    // may not take a float suffix (e.g. `5f32`).
     let mut suffix_int: Option<IntSuffix> = None;
     let mut suffix_float: Option<FloatSuffix> = None;
-    if i + 2 < bytes.len() + 1 && i + 3 <= bytes.len() {
+    if i + 3 <= bytes.len() {
+        let suffix_pos = i;
         let s = std::str::from_utf8(&bytes[i..i + 3]).unwrap_or("");
         match s {
-            "i32" => { suffix_int = Some(IntSuffix::I32); i += 3; }
-            "i64" => { suffix_int = Some(IntSuffix::I64); i += 3; }
-            "f32" => { suffix_float = Some(FloatSuffix::F32); i += 3; is_float = true; }
-            "f64" => { suffix_float = Some(FloatSuffix::F64); i += 3; is_float = true; }
+            "i32" => {
+                if had_frac {
+                    return Err(LexError::SuffixMismatch("i32".into(), suffix_pos));
+                }
+                suffix_int = Some(IntSuffix::I32);
+                i += 3;
+            }
+            "i64" => {
+                if had_frac {
+                    return Err(LexError::SuffixMismatch("i64".into(), suffix_pos));
+                }
+                suffix_int = Some(IntSuffix::I64);
+                i += 3;
+            }
+            "f32" => {
+                if !had_frac {
+                    return Err(LexError::SuffixMismatch("f32".into(), suffix_pos));
+                }
+                suffix_float = Some(FloatSuffix::F32);
+                i += 3;
+            }
+            "f64" => {
+                if !had_frac {
+                    return Err(LexError::SuffixMismatch("f64".into(), suffix_pos));
+                }
+                suffix_float = Some(FloatSuffix::F64);
+                i += 3;
+            }
             _ => {}
         }
     }
 
     let raw = std::str::from_utf8(&bytes[start..num_end]).unwrap();
 
-    if is_float {
+    if had_frac {
         let v: f64 = raw.parse().map_err(|_| LexError::InvalidNumber(raw.to_string(), start))?;
         Ok((Token::Float(v, suffix_float), i))
     } else {
@@ -214,18 +244,19 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(Token, usize), LexError> {
     }
 }
 
-fn lex_string(bytes: &[u8], start: usize) -> Result<(String, usize), LexError> {
-    debug_assert_eq!(bytes[start], b'"');
+fn lex_string(src: &str, start: usize) -> Result<(String, usize), LexError> {
+    debug_assert_eq!(&src[start..start + 1], "\"");
     let mut i = start + 1;
     let mut out = String::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return Ok((out, i + 1)),
-            b'\\' => {
-                if i + 1 >= bytes.len() {
+    while i < src.len() {
+        let c = src[i..].chars().next().unwrap();
+        match c {
+            '"' => return Ok((out, i + 1)),
+            '\\' => {
+                if i + 1 >= src.len() {
                     return Err(LexError::UnterminatedString(start));
                 }
-                let esc = bytes[i + 1] as char;
+                let esc = src[i + 1..].chars().next().unwrap();
                 let ch = match esc {
                     'n' => '\n',
                     't' => '\t',
@@ -236,11 +267,11 @@ fn lex_string(bytes: &[u8], start: usize) -> Result<(String, usize), LexError> {
                     other => return Err(LexError::InvalidEscape(other, i)),
                 };
                 out.push(ch);
-                i += 2;
+                i += 1 + esc.len_utf8();
             }
-            b => {
-                out.push(b as char);
-                i += 1;
+            c => {
+                out.push(c);
+                i += c.len_utf8();
             }
         }
     }
@@ -276,6 +307,107 @@ mod tests {
         assert!(matches!(toks[2].tok, Token::Float(_, None)));
         assert!(matches!(toks[3].tok, Token::Int(2, Some(IntSuffix::I64))));
         assert!(matches!(toks[4].tok, Token::Float(_, Some(FloatSuffix::F32))));
+    }
+
+    #[test]
+    fn lex_utf8_string_literal() {
+        let src = "\"こんにちは\"";
+        let toks = lex(src).unwrap();
+        assert_eq!(toks.len(), 1);
+        match &toks[0].tok {
+            Token::Str(s) => assert_eq!(s, "こんにちは"),
+            other => panic!("expected string, got {other:?}"),
+        }
+        assert_eq!(toks[0].span, Span::new(0, src.len()));
+    }
+
+    #[test]
+    fn lex_utf8_string_followed_by_token() {
+        let src = "\"あ\" x";
+        let toks = lex(src).unwrap();
+        assert_eq!(toks.len(), 2);
+        assert!(matches!(&toks[0].tok, Token::Str(s) if s == "あ"));
+        assert!(matches!(&toks[1].tok, Token::Ident(id) if id == "x"));
+        assert_eq!(toks[1].span, Span::new(6, 7));
+    }
+
+    #[test]
+    fn lex_mixed_utf8_and_escapes() {
+        let src = r#""日本語\n\t\r\0\\\"ok""#;
+        let toks = lex(src).unwrap();
+        match &toks[0].tok {
+            Token::Str(s) => assert_eq!(s, "日本語\n\t\r\0\\\"ok"),
+            other => panic!("expected string, got {other:?}"),
+        }
+        assert_eq!(toks[0].span, Span::new(0, src.len()));
+    }
+
+    #[test]
+    fn stray_multibyte_char_reports_actual_char_and_byte_offset() {
+        let src = "(def é";
+        let e = lex(src).unwrap_err();
+        match e {
+            LexError::UnexpectedChar(c, b) => {
+                assert_eq!(c, 'é');
+                assert_eq!(b, src.find('é').unwrap());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unterminated_string_reports_start_offset() {
+        let e = lex("\"abc").unwrap_err();
+        assert!(matches!(&e, LexError::UnterminatedString(0)), "{e:?}");
+        assert_eq!(e.byte(), 0);
+
+        let e = lex("\"あ\\").unwrap_err();
+        assert!(matches!(&e, LexError::UnterminatedString(0)), "{e:?}");
+        assert_eq!(e.byte(), 0);
+    }
+
+    #[test]
+    fn invalid_escape_reports_backslash_offset() {
+        let src = "\"あ\\q\"";
+        let e = lex(src).unwrap_err();
+        match e {
+            LexError::InvalidEscape(c, b) => {
+                assert_eq!(c, 'q');
+                assert_eq!(b, src.find('\\').unwrap());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn float_with_int_suffix_is_error() {
+        let e = lex("12.5i32").unwrap_err();
+        assert!(matches!(e, LexError::SuffixMismatch(_, _)), "{e:?}");
+        assert_eq!(e.byte(), 4);
+
+        let e = lex("-3.0i64").unwrap_err();
+        assert!(matches!(e, LexError::SuffixMismatch(_, _)), "{e:?}");
+        assert_eq!(e.byte(), 4);
+    }
+
+    #[test]
+    fn int_with_float_suffix_is_error() {
+        let e = lex("5f32").unwrap_err();
+        assert!(matches!(e, LexError::SuffixMismatch(_, _)), "{e:?}");
+        assert_eq!(e.byte(), 1);
+
+        let e = lex("42f64").unwrap_err();
+        assert!(matches!(e, LexError::SuffixMismatch(_, _)), "{e:?}");
+        assert_eq!(e.byte(), 2);
+    }
+
+    #[test]
+    fn matched_suffixes_still_lex() {
+        let toks = lex("7.0f64 9.5f32 12i64 -3i32").unwrap();
+        assert!(matches!(toks[0].tok, Token::Float(_, Some(FloatSuffix::F64))));
+        assert!(matches!(toks[1].tok, Token::Float(_, Some(FloatSuffix::F32))));
+        assert!(matches!(toks[2].tok, Token::Int(12, Some(IntSuffix::I64))));
+        assert!(matches!(toks[3].tok, Token::Int(-3, Some(IntSuffix::I32))));
     }
 
     #[test]

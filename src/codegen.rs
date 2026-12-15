@@ -1,6 +1,7 @@
 //! LLVM IR codegen using inkwell.
 
 use crate::ast::*;
+use crate::builtins::{self, Builtin, Lowering};
 use crate::typeck::{TypeCk, VariantInfo, mangle_method};
 use inkwell::AddressSpace;
 use inkwell::FloatPredicate;
@@ -152,6 +153,11 @@ impl<'ctx> Codegen<'ctx> {
         self.fns.insert(
             "risp_str_cstr".into(),
             self.module.add_function("risp_str_cstr", cstr_ty, None),
+        );
+        let str_eq_ty = i32_ty.fn_type(&[i8ptr_ty.into(), i8ptr_ty.into()], false);
+        self.fns.insert(
+            "risp_str_eq".into(),
+            self.module.add_function("risp_str_eq", str_eq_ty, None),
         );
         let i64_ty = self.context.i64_type();
         let box_alloc_ty = i8ptr_ty.fn_type(&[i64_ty.into()], false);
@@ -2260,50 +2266,10 @@ impl<'ctx> Codegen<'ctx> {
         args: &[Expr],
         ret_ty: &Type,
     ) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+        if let Some(builtin) = builtins::lookup(callee) {
+            return self.emit_builtin_call(callee, builtin, args, ret_ty);
+        }
         match callee {
-            "+" | "-" | "*" | "/" | "mod" => Ok(Some(self.emit_arith_call(callee, args, ret_ty)?)),
-            "<" | "<=" | ">" | ">=" | "=" | "!=" => {
-                let a = self.emit_expr(&args[0])?.unwrap();
-                let b = self.emit_expr(&args[1])?.unwrap();
-                let v = self.emit_cmp(callee, a, b)?;
-                Ok(Some(v.into()))
-            }
-            "and" => Ok(Some(self.emit_short_circuit_and(args)?.into())),
-            "or" => Ok(Some(self.emit_short_circuit_or(args)?.into())),
-            "not" => {
-                let a = self.emit_expr(&args[0])?.unwrap().into_int_value();
-                let v = self.builder.build_not(a, "nottmp").map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                Ok(Some(v.into()))
-            }
-            "println" => {
-                self.emit_print(args, true)?;
-                Ok(None)
-            }
-            "print" => {
-                self.emit_print(args, false)?;
-                Ok(None)
-            }
-            "str-concat" => Ok(Some(self.emit_str_concat(args)?.into())),
-            "str-len" => Ok(Some(self.emit_str_len(args)?.into())),
-            "aget" => Ok(Some(self.emit_aget(args)?)),
-            "aset!" => {
-                self.emit_aset(args)?;
-                Ok(None)
-            }
-            "alen" => Ok(Some(self.emit_alen(args)?.into())),
-            "unbox" => Ok(Some(self.emit_unbox(args)?)),
-            "borrow" => self.emit_borrow(&args[0]),
-            "vpush!" => {
-                self.emit_vpush(args)?;
-                Ok(None)
-            }
-            "vget" => Ok(Some(self.emit_vget(args)?)),
-            "vlen" => Ok(Some(self.emit_vlen(args)?.into())),
-            "rc" => Ok(Some(self.emit_rc_of(&args[0])?)),
-            "rc-clone" => Ok(Some(self.emit_rc_clone(&args[0])?)),
-            "downgrade" => Ok(Some(self.emit_downgrade(&args[0])?)),
-            "upgrade" => Ok(Some(self.emit_upgrade(&args[0])?)),
-            "rc-is-null" => Ok(Some(self.emit_rc_is_null(&args[0])?.into())),
             _ if self.structs.contains_key(callee) => {
                 Ok(Some(self.emit_struct_lit(callee, args)?))
             }
@@ -2355,6 +2321,97 @@ impl<'ctx> Codegen<'ctx> {
                     Ok(call.try_as_basic_value().basic())
                 }
             }
+        }
+    }
+
+    /// Lower a builtin call selected from the shared metadata table.
+    fn emit_builtin_call(
+        &mut self,
+        callee: &str,
+        builtin: &Builtin,
+        args: &[Expr],
+        ret_ty: &Type,
+    ) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+        match builtin.lowering {
+            Lowering::Arith => Ok(Some(self.emit_arith_call(callee, args, ret_ty)?)),
+            Lowering::Cmp => {
+                let a = self.emit_expr(&args[0])?.unwrap();
+                let b = self.emit_expr(&args[1])?.unwrap();
+                if a.is_pointer_value() {
+                    if callee != "=" && callee != "!=" {
+                        return Err(CodegenError::Internal(format!(
+                            "ordering comparison on str ({callee})"
+                        )));
+                    }
+                    let f = self.fns["risp_str_eq"];
+                    let call = self
+                        .builder
+                        .build_call(f, &[a.into(), b.into()], "streq")
+                        .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+                    let raw = call
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| CodegenError::Internal("risp_str_eq void".into()))?
+                        .into_int_value();
+                    let zero = self.context.i32_type().const_zero();
+                    let eq = self
+                        .builder
+                        .build_int_compare(IntPredicate::NE, raw, zero, "streq.bool")
+                        .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+                    let out = if callee == "=" {
+                        eq
+                    } else {
+                        self.builder
+                            .build_not(eq, "strne")
+                            .map_err(|e| CodegenError::Llvm(e.to_string()))?
+                    };
+                    self.emit_drop(a, &Type::Str)?;
+                    self.emit_drop(b, &Type::Str)?;
+                    Ok(Some(out.into()))
+                } else {
+                    let v = self.emit_cmp(callee, a, b)?;
+                    Ok(Some(v.into()))
+                }
+            }
+            Lowering::And => Ok(Some(self.emit_short_circuit_and(args)?.into())),
+            Lowering::Or => Ok(Some(self.emit_short_circuit_or(args)?.into())),
+            Lowering::Not => {
+                let a = self.emit_expr(&args[0])?.unwrap().into_int_value();
+                let v = self
+                    .builder
+                    .build_not(a, "nottmp")
+                    .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+                Ok(Some(v.into()))
+            }
+            Lowering::Print => {
+                self.emit_print(args, false)?;
+                Ok(None)
+            }
+            Lowering::Println => {
+                self.emit_print(args, true)?;
+                Ok(None)
+            }
+            Lowering::StrConcat => Ok(Some(self.emit_str_concat(args)?.into())),
+            Lowering::StrLen => Ok(Some(self.emit_str_len(args)?.into())),
+            Lowering::ArrayGet => Ok(Some(self.emit_aget(args)?)),
+            Lowering::ArraySet => {
+                self.emit_aset(args)?;
+                Ok(None)
+            }
+            Lowering::ArrayLen => Ok(Some(self.emit_alen(args)?.into())),
+            Lowering::Unbox => Ok(Some(self.emit_unbox(args)?)),
+            Lowering::Borrow => self.emit_borrow(&args[0]),
+            Lowering::VecPush => {
+                self.emit_vpush(args)?;
+                Ok(None)
+            }
+            Lowering::VecGet => Ok(Some(self.emit_vget(args)?)),
+            Lowering::VecLen => Ok(Some(self.emit_vlen(args)?.into())),
+            Lowering::RcNew => Ok(Some(self.emit_rc_of(&args[0])?)),
+            Lowering::RcClone => Ok(Some(self.emit_rc_clone(&args[0])?)),
+            Lowering::RcDowngrade => Ok(Some(self.emit_downgrade(&args[0])?)),
+            Lowering::RcUpgrade => Ok(Some(self.emit_upgrade(&args[0])?)),
+            Lowering::RcIsNull => Ok(Some(self.emit_rc_is_null(&args[0])?.into())),
         }
     }
 

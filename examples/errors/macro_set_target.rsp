@@ -1,0 +1,9 @@
+; A macro set! target must expand to a variable.
+;;! error_at: 6:3
+;;! error_contains: macro set! target must be a variable
+
+(defmacro bump [v]
+  (set! v (+ v 1)))
+
+(defn main [] -> i32
+  (bump 1))
