@@ -1,0 +1,30 @@
+; An owned local declared inside a loop body is fresh each iteration and may move.
+;;! stdout: ok: loop-local-owned
+;;! exit: 0
+
+(defn sum-with-loop [] -> i32
+  (let [i: i32 0, sum: i32 0]
+    (do
+      (loop
+        (let [b: (Box i32) (box 1)]
+          (if (= i 3)
+            (break)
+            (do
+              (set! sum (+ sum (unbox b)))
+              (set! i (+ i 1))))))
+      sum)))
+
+(defn sum-with-while [] -> i32
+  (let [i: i32 0, sum: i32 0]
+    (do
+      (while (< i 3)
+        (let [b: (Box i32) (box 2)]
+          (do
+            (set! sum (+ sum (unbox b)))
+            (set! i (+ i 1)))))
+      sum)))
+
+(defn main [] -> i32
+  (if (and (= (sum-with-loop) 3) (= (sum-with-while) 6))
+    (do (println "ok: loop-local-owned") 0)
+    (do (println "FAIL: loop-local-owned") 1)))

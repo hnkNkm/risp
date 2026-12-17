@@ -1,0 +1,63 @@
+; `break` must drop owned locals in scopes exited by the break (Rc/Weak proof).
+;;! stdout: ok: break-drop
+;;! exit: 0
+
+(enum Carrier
+  Empty
+  Hold (Rc i32))
+
+(defn check-loop [] -> bool
+  (let [a: (Rc i32) (rc 1), w: (Weak i32) (downgrade a)]
+    (do
+      (loop
+        (let [b: (Rc i32) (rc-clone a)]
+          (let [c: (Rc i32) (rc-clone b)]
+            (break))))
+      (set! a (rc 2))
+      (rc-is-null (upgrade w)))))
+
+(defn check-while [] -> bool
+  (let [a: (Rc i32) (rc 1), w: (Weak i32) (downgrade a), i: i32 0]
+    (do
+      (while (< i 1)
+        (let [b: (Rc i32) (rc-clone a)]
+          (do
+            (set! i 1)
+            (break))))
+      (set! a (rc 2))
+      (rc-is-null (upgrade w)))))
+
+(defn check-nested-loops [] -> bool
+  (let [a: (Rc i32) (rc 1), w: (Weak i32) (downgrade a), i: i32 0]
+    (do
+      (loop
+        (let [outer: (Rc i32) (rc-clone a)]
+          (do
+            (while (< i 1)
+              (let [inner: (Rc i32) (rc-clone a)]
+                (do
+                  (set! i 1)
+                  (break))))
+            (break))))
+      (set! a (rc 2))
+      (rc-is-null (upgrade w)))))
+
+(defn check-match-binding [] -> bool
+  (let [a: (Rc i32) (rc 1), w: (Weak i32) (downgrade a)]
+    (do
+      (loop
+        (let [c: Carrier (Hold (rc-clone a))]
+          (match c
+            (Empty (break))
+            (Hold r
+              (let [nested: (Rc i32) (rc-clone r)]
+                (break))))))
+      (set! a (rc 2))
+      (rc-is-null (upgrade w)))))
+
+(defn main [] -> i32
+  (if (and (check-loop)
+           (and (check-while)
+                (and (check-nested-loops) (check-match-binding))))
+    (do (println "ok: break-drop") 0)
+    (do (println "FAIL: break-drop") 1)))

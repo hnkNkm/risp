@@ -1,0 +1,12 @@
+; Moving a field out of an outer struct local inside a loop must be rejected.
+;;! error_at: 11:9
+;;! error_contains: use of moved value
+
+(struct Holder [b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1))]
+    (do
+      (loop
+        (unbox (field h b)))
+      0)))

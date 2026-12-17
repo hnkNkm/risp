@@ -1,0 +1,10 @@
+; Moving an outer local inside a loop would reuse the moved value on the next iteration.
+;;! error_at: 9:9
+;;! error_contains: use of moved value
+
+(defn main [] -> i32
+  (let [b: (Box i32) (box 1)]
+    (do
+      (loop
+        (unbox b))
+      0)))

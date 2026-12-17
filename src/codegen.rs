@@ -33,6 +33,15 @@ struct LocalSlot<'ctx> {
     is_param: bool,
 }
 
+/// A loop's `break` target together with the `local_stack` depth at loop entry.
+/// Locals above that depth belong to scopes exited by `break` and must be
+/// dropped before branching to the exit block.
+#[derive(Clone, Copy)]
+struct LoopExit<'ctx> {
+    block: BasicBlock<'ctx>,
+    stack_depth: usize,
+}
+
 fn is_move_type(ty: &Type) -> bool {
     matches!(ty, Type::Named(_) | Type::Box(_) | Type::Vec { .. })
 }
@@ -64,8 +73,8 @@ pub struct Codegen<'ctx> {
     current_fn: Option<String>,
     /// Loop header for self-tail-call optimization.
     loop_header: Option<BasicBlock<'ctx>>,
-    /// Exit blocks for nested `while` / `loop` (`break` targets).
-    loop_exits: Vec<BasicBlock<'ctx>>,
+    /// Exit targets for nested `while` / `loop` (`break` targets).
+    loop_exits: Vec<LoopExit<'ctx>>,
     str_count: usize,
     structs: HashMap<String, StructDef>,
     enums: HashMap<String, EnumDef>,
@@ -1461,12 +1470,17 @@ impl<'ctx> Codegen<'ctx> {
                 Ok(None)
             }
             ExprKind::Break => {
-                let exit = *self
+                let target = *self
                     .loop_exits
                     .last()
                     .ok_or_else(|| CodegenError::Internal("break without loop".into()))?;
+                // Drop and zero locals from scopes exited by `break` (inner
+                // lets, match arm bindings) before branching to the loop exit.
+                for slot in self.local_stack[target.stack_depth..].iter().rev() {
+                    self.drop_local_and_zero(slot, "break.drop")?;
+                }
                 self.builder
-                    .build_unconditional_branch(exit)
+                    .build_unconditional_branch(target.block)
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?;
                 Ok(None)
             }
@@ -2288,6 +2302,7 @@ impl<'ctx> Codegen<'ctx> {
         let cond_bb = self.context.append_basic_block(fv, "while.cond");
         let body_bb = self.context.append_basic_block(fv, "while.body");
         let end_bb = self.context.append_basic_block(fv, "while.end");
+        let stack_depth = self.local_stack.len();
 
         self.builder
             .build_unconditional_branch(cond_bb)
@@ -2302,7 +2317,10 @@ impl<'ctx> Codegen<'ctx> {
             .build_conditional_branch(cv, body_bb, end_bb)
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
-        self.loop_exits.push(end_bb);
+        self.loop_exits.push(LoopExit {
+            block: end_bb,
+            stack_depth,
+        });
         self.builder.position_at_end(body_bb);
         let _ = self.emit_expr(body)?;
         if !self.block_terminated() {
@@ -2325,12 +2343,16 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
         let body_bb = self.context.append_basic_block(fv, "loop.body");
         let end_bb = self.context.append_basic_block(fv, "loop.end");
+        let stack_depth = self.local_stack.len();
 
         self.builder
             .build_unconditional_branch(body_bb)
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
-        self.loop_exits.push(end_bb);
+        self.loop_exits.push(LoopExit {
+            block: end_bb,
+            stack_depth,
+        });
         self.builder.position_at_end(body_bb);
         let _ = self.emit_expr(body)?;
         if !self.block_terminated() {
