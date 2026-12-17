@@ -1,0 +1,11 @@
+; Explicit bare Named enum payload is rejected (Named must be wrapped in Box/Rc/Weak).
+;;! error_at: 6:3
+;;! error_contains: ADT field/payload type
+
+(enum E
+  A: Point)
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  0)

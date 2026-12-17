@@ -42,7 +42,9 @@ pub enum TypeError {
     AssignRef(String, Span),
     #[error("array element type {0} is not supported")]
     BadArrayElem(Type, Span),
-    #[error("ADT field/payload type {0} is not supported")]
+    #[error(
+        "ADT field/payload type {0} is not supported (named types must be wrapped in Box/Rc/Weak)"
+    )]
     BadAdtField(Type, Span),
     #[error("arrays cannot be used as function parameters or return types yet")]
     ArrayInSignature(Span),
@@ -2897,6 +2899,33 @@ mod tests {
             matches!(&empty_enum, TypeError::EmptyEnum(name, _) if name == "E"),
             "unexpected error {empty_enum:?}"
         );
+    }
+
+    #[test]
+    fn explicit_enum_bare_named_payload_is_rejected() {
+        for src in [
+            "(enum E A: Point) (struct Point [x: i32]) (defn main [] -> i32 0)",
+            "(struct Point [x: i32]) (enum E A: Point) (defn main [] -> i32 0)",
+        ] {
+            let err = check_src(src).expect_err("bare Named enum payload should be rejected");
+            match &err {
+                TypeError::BadAdtField(Type::Named(name), _) => {
+                    assert_eq!(name, "Point", "src: {src}");
+                }
+                other => panic!("expected BadAdtField(Named), got {other:?}\nsrc: {src}"),
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_enum_wrapped_named_payload_allows_forward_refs() {
+        for src in [
+            "(enum E A: (Box Point)) (struct Point [x: i32]) (defn main [] -> i32 0)",
+            "(enum E A: (Rc Point)) (struct Point [x: i32]) (defn main [] -> i32 0)",
+            "(enum E A: (Weak Point)) (struct Point [x: i32]) (defn main [] -> i32 0)",
+        ] {
+            assert!(check_src(src).is_ok(), "src: {src}");
+        }
     }
 
     #[test]
