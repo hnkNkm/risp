@@ -1,0 +1,15 @@
+; Moving a borrowed local is rejected while a Ref to it is live.
+;;! error_at: 14:13
+;;! error_contains: cannot move "p" while it is borrowed
+
+(struct Point [x: i32, y: i32])
+
+(defn take [p: Point] -> i32
+  (field p x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)
+        r: (Ref Point) (borrow p)]
+    (do
+      (take p)
+      (field r x))))

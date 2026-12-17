@@ -1,0 +1,11 @@
+; A Ref cannot escape the scope of the local it borrows.
+;;! error_at: 10:11
+;;! error_contains: reference to "p" would outlive the borrowed local
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [r: (Ref Point)
+        (let [p: Point (Point 3 4)]
+          (borrow p))]
+    (field r x)))

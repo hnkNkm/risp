@@ -134,6 +134,14 @@ pub enum TypeError {
     CannotReturnRef(Span),
     #[error("cannot move out of a reference")]
     MoveOutOfRef(Span),
+    #[error("cannot move {0:?} while it is borrowed")]
+    MoveWhileBorrowed(String, Span),
+    #[error("cannot assign to {0:?} while it is borrowed")]
+    AssignWhileBorrowed(String, Span),
+    #[error("reference to {local:?} would outlive the borrowed local")]
+    RefOutlivesSource { local: String, span: Span },
+    #[error("cannot shadow local {0:?} while it is borrowed")]
+    BorrowShadowed(String, Span),
     #[error("main must have signature [] -> i32, found {found}")]
     InvalidMainSignature { found: String, span: Span },
     #[error("missing main function")]
@@ -191,26 +199,68 @@ impl TypeError {
             | TypeError::UseAfterMove(_, s)
             | TypeError::CannotReturnRef(s)
             | TypeError::MoveOutOfRef(s)
+            | TypeError::MoveWhileBorrowed(_, s)
+            | TypeError::AssignWhileBorrowed(_, s)
+            | TypeError::RefOutlivesSource { span: s, .. }
+            | TypeError::BorrowShadowed(_, s)
             | TypeError::InvalidMainSignature { span: s, .. } => Some(*s),
             TypeError::NoMain => None,
         }
     }
 }
 
-/// Local binding with move-tracking for Named (struct/enum) types.
+/// Local binding with move and borrow tracking for Named (struct/enum) types.
 #[derive(Debug, Clone)]
 struct Local {
     ty: Type,
     moved: bool,
+    /// Number of active shared borrows of this local (temporary borrows stay
+    /// conservatively active for the rest of the function check).
+    borrow_count: u32,
+    /// For a `(Ref T)` local, the local name(s) it borrows from. Empty for
+    /// function parameters and refs whose source is unknown.
+    borrow_sources: Vec<String>,
 }
 
 impl Local {
     fn new(ty: Type) -> Self {
-        Self { ty, moved: false }
+        Self {
+            ty,
+            moved: false,
+            borrow_count: 0,
+            borrow_sources: Vec::new(),
+        }
     }
 }
 
 type Env = HashMap<String, Local>;
+
+/// Provenance of an expression result: which locals a resulting `Ref` borrows
+/// from, and which `(borrow x)` expressions created a fresh borrow token in the
+/// expression itself (as opposed to aliasing an existing `Ref` local).
+#[derive(Debug, Default, Clone)]
+struct ExprInfo {
+    ref_sources: Vec<String>,
+    fresh_borrows: Vec<String>,
+}
+
+fn push_unique(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+fn union_into(dst: &mut Vec<String>, src: &[String]) {
+    for s in src {
+        push_unique(dst, s);
+    }
+}
+
+fn decrement_borrow(env: &mut Env, source: &str) {
+    if let Some(local) = env.get_mut(source) {
+        local.borrow_count = local.borrow_count.saturating_sub(1);
+    }
+}
 
 /// How a value is consumed at an expression position.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -938,7 +988,21 @@ impl TypeCk {
         env: &mut Env,
         mode: UseMode,
     ) -> Result<Type, TypeError> {
+        Ok(self.check_expr_prov(e, env, mode)?.0)
+    }
+
+    /// Check an expression and also return `Ref` provenance used for lexical
+    /// borrow tracking. `fresh_borrows` lists locals borrowed directly by a
+    /// `(borrow x)` expression in this expression (a token that a `Ref` local
+    /// binding may claim); `ref_sources` lists all locals the result refers to.
+    fn check_expr_prov(
+        &mut self,
+        e: &mut Expr,
+        env: &mut Env,
+        mode: UseMode,
+    ) -> Result<(Type, ExprInfo), TypeError> {
         let span = e.span;
+        let mut info = ExprInfo::default();
         let ty = match &mut e.kind {
             ExprKind::Lit(l) => {
                 let ty = lit_type(l);
@@ -955,9 +1019,15 @@ impl TypeCk {
                         return Err(TypeError::UseAfterMove(name.clone(), span));
                     }
                     let ty = local.ty.clone();
+                    let sources = local.borrow_sources.clone();
+                    let borrow_count = local.borrow_count;
                     if mode == UseMode::Move && is_move_type(&ty) {
+                        if borrow_count > 0 {
+                            return Err(TypeError::MoveWhileBorrowed(name.clone(), span));
+                        }
                         env.get_mut(name).unwrap().moved = true;
                     }
+                    info.ref_sources = sources;
                     ty
                 } else if let Some(t) = self.consts.get(name) {
                     t.clone()
@@ -974,18 +1044,27 @@ impl TypeCk {
                 let ct = self.check_expr(cond, env, UseMode::Move)?;
                 expect(&Type::Bool, &ct, cond_span)?;
                 let before = env.clone();
-                let tt = self.check_expr(then_branch, env, mode)?;
+                let (tt, tinfo) = self.check_expr_prov(then_branch, env, mode)?;
                 let after_then = env.clone();
                 *env = before.clone();
                 let et_span = else_branch.span;
-                let et = self.check_expr(else_branch, env, mode)?;
+                let (et, einfo) = self.check_expr_prov(else_branch, env, mode)?;
                 let after_else = env.clone();
                 *env = before;
                 for (name, local) in env.iter_mut() {
-                    let a = after_then.get(name).map(|l| l.moved).unwrap_or(false);
-                    let b = after_else.get(name).map(|l| l.moved).unwrap_or(false);
-                    local.moved = a || b;
+                    let a = after_then.get(name);
+                    let b = after_else.get(name);
+                    let a_moved = a.map(|l| l.moved).unwrap_or(false);
+                    let b_moved = b.map(|l| l.moved).unwrap_or(false);
+                    local.moved = a_moved || b_moved;
+                    let a_count = a.map(|l| l.borrow_count).unwrap_or(local.borrow_count);
+                    let b_count = b.map(|l| l.borrow_count).unwrap_or(local.borrow_count);
+                    local.borrow_count = local.borrow_count.max(a_count).max(b_count);
                 }
+                union_into(&mut info.ref_sources, &tinfo.ref_sources);
+                union_into(&mut info.ref_sources, &einfo.ref_sources);
+                union_into(&mut info.fresh_borrows, &tinfo.fresh_borrows);
+                union_into(&mut info.fresh_borrows, &einfo.fresh_borrows);
                 if tt != et {
                     return Err(TypeError::Mismatch {
                         expected: tt,
@@ -996,19 +1075,85 @@ impl TypeCk {
                 tt
             }
             ExprKind::Let { bindings, body } => {
-                let snapshot: Vec<(String, Option<Local>)> = bindings
-                    .iter()
-                    .map(|b| (b.name.clone(), env.get(&b.name).cloned()))
-                    .collect();
+                let mut snapshot: Vec<(String, Option<Local>)> = Vec::new();
+                let mut snapshot_names: HashSet<String> = HashSet::new();
+                let mut introduced: HashSet<String> = HashSet::new();
                 for b in bindings.iter_mut() {
                     self.resolve_type(&b.ty, b.span)?;
                     reject_unit_value_type(&b.ty, b.span, "a local binding type")?;
                     let val_span = b.value.span;
-                    let vt = self.check_expr(&mut b.value, env, UseMode::Move)?;
+                    let (vt, vinfo) = self.check_expr_prov(&mut b.value, env, UseMode::Move)?;
                     expect(&b.ty, &vt, val_span)?;
-                    env.insert(b.name.clone(), Local::new(b.ty.clone()));
+                    if snapshot_names.insert(b.name.clone()) {
+                        snapshot.push((b.name.clone(), env.get(&b.name).cloned()));
+                    }
+                    if let Some(existing) = env.get(&b.name) {
+                        if existing.borrow_count > 0 {
+                            return Err(TypeError::BorrowShadowed(b.name.clone(), b.span));
+                        }
+                        if introduced.contains(&b.name) {
+                            // An earlier binding in this same `let` is shadowed;
+                            // its `Ref` borrow token ends here.
+                            let old_sources = existing.borrow_sources.clone();
+                            for s in old_sources {
+                                decrement_borrow(env, &s);
+                            }
+                        }
+                    }
+                    let mut local = Local::new(b.ty.clone());
+                    if matches!(b.ty, Type::Ref(_)) {
+                        for s in &vinfo.ref_sources {
+                            if !vinfo.fresh_borrows.iter().any(|f| f == s) {
+                                // Aliasing an existing Ref adds another live Ref
+                                // local, so count one more borrow of its source.
+                                if let Some(src) = env.get_mut(s) {
+                                    src.borrow_count += 1;
+                                }
+                            }
+                        }
+                        local.borrow_sources = vinfo.ref_sources.clone();
+                    }
+                    env.insert(b.name.clone(), local);
+                    introduced.insert(b.name.clone());
                 }
-                let bt = self.check_expr(body, env, mode)?;
+                let (bt, binfo) = self.check_expr_prov(body, env, mode)?;
+                for src in &binfo.ref_sources {
+                    if introduced.contains(src) {
+                        return Err(TypeError::RefOutlivesSource {
+                            local: src.clone(),
+                            span: body.span,
+                        });
+                    }
+                }
+                // Decrement tokens owned by Ref locals leaving this scope. If the
+                // body returns a ref to the same source without a fresh borrow,
+                // transfer that Ref local's token to the escaping result instead.
+                let mut transferred: HashSet<String> = HashSet::new();
+                let mut transfer_fresh: Vec<String> = Vec::new();
+                let introduced_names: Vec<String> = {
+                    let mut v: Vec<String> = introduced.iter().cloned().collect();
+                    v.sort();
+                    v
+                };
+                for name in &introduced_names {
+                    let sources = env
+                        .get(name)
+                        .map(|l| l.borrow_sources.clone())
+                        .unwrap_or_default();
+                    for s in sources {
+                        if binfo.fresh_borrows.iter().any(|f| f == &s) {
+                            decrement_borrow(env, &s);
+                        } else if binfo.ref_sources.iter().any(|r| r == &s) {
+                            if transferred.insert(s.clone()) {
+                                push_unique(&mut transfer_fresh, &s);
+                            } else {
+                                decrement_borrow(env, &s);
+                            }
+                        } else {
+                            decrement_borrow(env, &s);
+                        }
+                    }
+                }
                 for (name, prev) in snapshot {
                     match prev {
                         Some(t) => {
@@ -1019,15 +1164,38 @@ impl TypeCk {
                         }
                     }
                 }
+                // Any surviving Ref local must still have its borrowed source
+                // in scope.
+                let mut names: Vec<&String> = env.keys().collect();
+                names.sort();
+                for name in names {
+                    let sources = env[name].borrow_sources.clone();
+                    for s in sources {
+                        if !env.contains_key(&s) {
+                            return Err(TypeError::RefOutlivesSource {
+                                local: s,
+                                span,
+                            });
+                        }
+                    }
+                }
+                info = binfo;
+                union_into(&mut info.fresh_borrows, &transfer_fresh);
                 bt
             }
             ExprKind::Do(exprs) => {
                 let mut last = Type::Unit;
+                let mut last_info = ExprInfo::default();
                 let n = exprs.len();
                 for (i, ex) in exprs.iter_mut().enumerate() {
                     let m = if i + 1 == n { mode } else { UseMode::Move };
-                    last = self.check_expr(ex, env, m)?;
+                    let (t, ei) = self.check_expr_prov(ex, env, m)?;
+                    last = t;
+                    if i + 1 == n {
+                        last_info = ei;
+                    }
                 }
+                info = last_info;
                 last
             }
             ExprKind::Cast { ty, expr } => {
@@ -1040,15 +1208,18 @@ impl TypeCk {
             }
             ExprKind::Set { name, value } => {
                 let expected = if let Some(local) = env.get(name) {
+                    if matches!(local.ty, Type::Ref(_)) {
+                        return Err(TypeError::AssignRef(name.clone(), span));
+                    }
+                    if local.borrow_count > 0 {
+                        return Err(TypeError::AssignWhileBorrowed(name.clone(), span));
+                    }
                     local.ty.clone()
                 } else if self.consts.contains_key(name) {
                     return Err(TypeError::AssignConst(name.clone(), span));
                 } else {
                     return Err(TypeError::UndefinedVar(name.clone(), span));
                 };
-                if matches!(expected, Type::Ref(_)) {
-                    return Err(TypeError::AssignRef(name.clone(), span));
-                }
                 let val_span = value.span;
                 let vt = self.check_expr(value, env, UseMode::Move)?;
                 expect(&expected, &vt, val_span)?;
@@ -1060,6 +1231,7 @@ impl TypeCk {
             }
             ExprKind::While { cond, body } => {
                 let snapshot = snapshot_moved(env);
+                let borrow_snapshot = snapshot_borrows(env);
                 let cond_span = cond.span;
                 let ct = self.check_expr(cond, env, UseMode::Move)?;
                 expect(&Type::Bool, &ct, cond_span)?;
@@ -1069,15 +1241,18 @@ impl TypeCk {
                 self.loop_depth -= 1;
                 body_res?;
                 reject_loop_carried_moves(&snapshot, env, body.span)?;
+                restore_borrows(env, &borrow_snapshot);
                 Type::Unit
             }
             ExprKind::Loop { body } => {
                 let snapshot = snapshot_moved(env);
+                let borrow_snapshot = snapshot_borrows(env);
                 self.loop_depth += 1;
                 let body_res = self.check_expr(body, env, UseMode::Move);
                 self.loop_depth -= 1;
                 body_res?;
                 reject_loop_carried_moves(&snapshot, env, body.span)?;
+                restore_borrows(env, &borrow_snapshot);
                 Type::Unit
             }
             ExprKind::Break => {
@@ -1145,17 +1320,29 @@ impl TypeCk {
                     if via_ref {
                         return Err(TypeError::MoveOutOfRef(span));
                     }
-                    mark_place_base_moved(base.as_ref(), env);
+                    mark_place_base_moved(base.as_ref(), env, span)?;
                 }
                 field_ty
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.check_match(scrutinee, arms, env, span, mode)?
+                let (ty, minfo) = self.check_match(scrutinee, arms, env, span, mode)?;
+                info = minfo;
+                ty
             }
-            ExprKind::Call { callee, args } => self.check_call(callee, args, env, span)?,
+            ExprKind::Call { callee, args } => {
+                let ty = self.check_call(callee, args, env, span)?;
+                if callee == "borrow"
+                    && matches!(ty, Type::Ref(_))
+                    && let Some(ExprKind::Var(name)) = args.first().map(|a| &a.kind)
+                {
+                    info.ref_sources = vec![name.clone()];
+                    info.fresh_borrows = vec![name.clone()];
+                }
+                ty
+            }
         };
         e.ty = Some(ty.clone());
-        Ok(ty)
+        Ok((ty, info))
     }
 
     fn check_match(
@@ -1165,7 +1352,7 @@ impl TypeCk {
         env: &mut Env,
         span: Span,
         mode: UseMode,
-    ) -> Result<Type, TypeError> {
+    ) -> Result<(Type, ExprInfo), TypeError> {
         let st = self.check_expr(scrutinee, env, UseMode::Move)?;
         let Type::Named(ref ename) = st else {
             return Err(TypeError::MatchNonEnum(st, span));
@@ -1176,8 +1363,10 @@ impl TypeCk {
 
         let mut seen = HashSet::new();
         let mut result_ty: Option<Type> = None;
+        let mut result_info = ExprInfo::default();
         let before = env.clone();
         let mut moved_union: HashMap<String, bool> = HashMap::new();
+        let mut borrow_max: HashMap<String, u32> = HashMap::new();
 
         for arm in arms.iter_mut() {
             *env = before.clone();
@@ -1208,17 +1397,39 @@ impl TypeCk {
             }
 
             let prev = if let (Some(pty), Some(bname)) = (&info.payload, &arm.binding) {
+                if env
+                    .get(bname)
+                    .is_some_and(|existing| existing.borrow_count > 0)
+                {
+                    return Err(TypeError::BorrowShadowed(bname.clone(), arm.span));
+                }
                 let prev = env.insert(bname.clone(), Local::new(pty.clone()));
                 Some((bname.clone(), prev))
             } else {
                 None
             };
 
-            let bt = self.check_expr(&mut arm.body, env, mode)?;
+            let (bt, arm_info) = self.check_expr_prov(&mut arm.body, env, mode)?;
+            if let Some((bname, _)) = &prev
+                && arm_info.ref_sources.iter().any(|s| s == bname)
+            {
+                return Err(TypeError::RefOutlivesSource {
+                    local: bname.clone(),
+                    span: arm.body.span,
+                });
+            }
             for (name, local) in env.iter() {
-                if before.contains_key(name) && local.moved {
+                if !before.contains_key(name) {
+                    continue;
+                }
+                if prev.as_ref().is_some_and(|(bname, _)| name == bname) {
+                    continue;
+                }
+                if local.moved {
                     *moved_union.entry(name.clone()).or_insert(false) = true;
                 }
+                let entry = borrow_max.entry(name.clone()).or_insert(0);
+                *entry = (*entry).max(local.borrow_count);
             }
             if let Some((bname, prev)) = prev {
                 match prev {
@@ -1231,6 +1442,9 @@ impl TypeCk {
                 }
             }
 
+            union_into(&mut result_info.ref_sources, &arm_info.ref_sources);
+            union_into(&mut result_info.fresh_borrows, &arm_info.fresh_borrows);
+
             match &result_ty {
                 None => result_ty = Some(bt),
                 Some(expected) => expect(expected, &bt, arm.body.span)?,
@@ -1239,10 +1453,13 @@ impl TypeCk {
 
         *env = before;
         for (name, moved) in moved_union {
+            if moved && let Some(local) = env.get_mut(&name) {
+                local.moved = true;
+            }
+        }
+        for (name, count) in borrow_max {
             if let Some(local) = env.get_mut(&name) {
-                if moved {
-                    local.moved = true;
-                }
+                local.borrow_count = local.borrow_count.max(count);
             }
         }
 
@@ -1252,7 +1469,7 @@ impl TypeCk {
             }
         }
 
-        Ok(result_ty.unwrap_or(Type::Unit))
+        Ok((result_ty.unwrap_or(Type::Unit), result_info))
     }
 
     /// Check that all args are the same numeric type; return that type.
@@ -1657,16 +1874,22 @@ impl TypeCk {
             }
             Operands::Borrow => {
                 let s = args[0].span;
-                if !matches!(args[0].kind, ExprKind::Var(_)) {
+                let ExprKind::Var(name) = &args[0].kind else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
                         ty: Type::Unit,
                         span: s,
                     });
-                }
+                };
+                let name = name.clone();
                 let at = self.check_expr(&mut args[0], env, UseMode::Ref)?;
                 match at {
-                    Type::Named(_) => Ok(Type::Ref(Box::new(at))),
+                    Type::Named(_) => {
+                        if let Some(local) = env.get_mut(&name) {
+                            local.borrow_count += 1;
+                        }
+                        Ok(Type::Ref(Box::new(at)))
+                    }
                     other => Err(TypeError::BadOperand {
                         op: callee.to_string(),
                         ty: other,
@@ -2022,16 +2245,21 @@ fn expect(expected: &Type, found: &Type, span: Span) -> Result<(), TypeError> {
 }
 
 /// Conservatively mark the root local of a place expression as moved after a
-/// move-type field is taken out of it.
-fn mark_place_base_moved(place: &Expr, env: &mut Env) {
+/// move-type field is taken out of it. Rejects the move if that local is
+/// currently borrowed.
+fn mark_place_base_moved(place: &Expr, env: &mut Env, span: Span) -> Result<(), TypeError> {
     match &place.kind {
         ExprKind::Var(name) => {
             if let Some(local) = env.get_mut(name) {
+                if local.borrow_count > 0 {
+                    return Err(TypeError::MoveWhileBorrowed(name.clone(), span));
+                }
                 local.moved = true;
             }
+            Ok(())
         }
-        ExprKind::Field { base, .. } => mark_place_base_moved(base, env),
-        _ => {}
+        ExprKind::Field { base, .. } => mark_place_base_moved(base, env, span),
+        _ => Ok(()),
     }
 }
 
@@ -2044,6 +2272,25 @@ fn snapshot_moved(env: &Env) -> Vec<(String, bool)> {
         .collect();
     snapshot.sort_by(|a, b| a.0.cmp(&b.0));
     snapshot
+}
+
+/// Snapshot each local's borrow count so borrows introduced while checking a
+/// loop body do not leak into the enclosing scope.
+fn snapshot_borrows(env: &Env) -> Vec<(String, u32)> {
+    let mut snapshot: Vec<(String, u32)> = env
+        .iter()
+        .map(|(name, local)| (name.clone(), local.borrow_count))
+        .collect();
+    snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+    snapshot
+}
+
+fn restore_borrows(env: &mut Env, snapshot: &[(String, u32)]) {
+    for (name, count) in snapshot {
+        if let Some(local) = env.get_mut(name) {
+            local.borrow_count = *count;
+        }
+    }
 }
 
 /// Reject moving a local that existed before entering a loop: the loop may run
@@ -2816,6 +3063,266 @@ mod tests {
       (+ (point-x (borrow p)) (+ (field r x) (field r y))))))
 "#;
         assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn reassigning_borrowed_source_is_rejected() {
+        let src = r#"
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)
+        r: (Ref Point) (borrow p)]
+    (do
+      (set! p (Point 7 8))
+      (field r x))))
+"#;
+        let err = check_src(src).expect_err("set! on a borrowed local should fail");
+        match err {
+            TypeError::AssignWhileBorrowed(name, span) => {
+                assert_eq!(name, "p");
+                let expected = src.find("(set! p").unwrap();
+                assert_eq!(span.start, expected);
+            }
+            other => panic!("expected AssignWhileBorrowed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn moving_borrowed_source_is_rejected() {
+        let moved_var = r#"
+(struct Point [x: i32, y: i32])
+
+(defn take [p: Point] -> i32
+  (field p x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)
+        r: (Ref Point) (borrow p)]
+    (do
+      (take p)
+      (field r x))))
+"#;
+        let err = check_src(moved_var).expect_err("moving a borrowed local should fail");
+        match err {
+            TypeError::MoveWhileBorrowed(name, span) => {
+                assert_eq!(name, "p");
+                let expected = moved_var.find("(take p)").unwrap() + "(take ".len();
+                assert_eq!(span.start, expected);
+            }
+            other => panic!("expected MoveWhileBorrowed, got {other:?}"),
+        }
+
+        let moved_field = r#"
+(struct Holder [b: (Box i32), n: i32])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1) 2)
+        r: (Ref Holder) (borrow h)]
+    (do
+      (unbox (field h b))
+      (field r n))))
+"#;
+        let err = check_src(moved_field).expect_err("moving a borrowed field should fail");
+        match err {
+            TypeError::MoveWhileBorrowed(name, span) => {
+                assert_eq!(name, "h");
+                let expected = moved_field.find("(field h b)").unwrap();
+                assert_eq!(span.start, expected);
+            }
+            other => panic!("expected MoveWhileBorrowed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn borrowing_moved_source_is_rejected() {
+        let src = r#"
+(struct Point [x: i32, y: i32])
+
+(defn take [p: Point] -> i32
+  (field p x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (do
+      (take p)
+      (let [r: (Ref Point) (borrow p)]
+        (field r x)))))
+"#;
+        let err = check_src(src).expect_err("borrowing a moved local should fail");
+        match err {
+            TypeError::UseAfterMove(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected UseAfterMove, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn borrow_and_move_in_same_call_arguments_are_rejected() {
+        let move_after_borrow = r#"
+(struct Point [x: i32, y: i32])
+
+(defn take-both [r: (Ref Point), p: Point] -> i32
+  (field p x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (take-both (borrow p) p)))
+"#;
+        let err = check_src(move_after_borrow)
+            .expect_err("moving a local after borrowing it in the same call should fail");
+        match err {
+            TypeError::MoveWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected MoveWhileBorrowed, got {other:?}"),
+        }
+
+        let move_before_borrow = r#"
+(struct Point [x: i32, y: i32])
+
+(defn take-both [p: Point, r: (Ref Point)] -> i32
+  (field p x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (take-both p (borrow p))))
+"#;
+        let err = check_src(move_before_borrow)
+            .expect_err("borrowing a local moved earlier in the same call should fail");
+        match err {
+            TypeError::UseAfterMove(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected UseAfterMove, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ref_escaping_nested_let_scope_is_rejected() {
+        let src = r#"
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [r: (Ref Point)
+        (let [p: Point (Point 3 4)]
+          (borrow p))]
+    (field r x)))
+"#;
+        let err = check_src(src).expect_err("Ref escaping its source scope should fail");
+        match err {
+            TypeError::RefOutlivesSource { local, span } => {
+                assert_eq!(local, "p");
+                let expected = src.find("(borrow p)").unwrap();
+                assert_eq!(span.start, expected);
+            }
+            other => panic!("expected RefOutlivesSource, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_scope_ref_binding_and_scope_end_lifetime_are_allowed() {
+        let same_scope = r#"
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)
+        r: (Ref Point) (borrow p)]
+    (+ (field p x) (field r y))))
+"#;
+        assert!(check_src(same_scope).is_ok());
+
+        let scope_ends = r#"
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)]
+    (do
+      (let [r: (Ref Point) (borrow p)]
+        (field r x))
+      (set! p (Point 3 4))
+      (let [q: Point p]
+        (field q y)))))
+"#;
+        assert!(check_src(scope_ends).is_ok());
+    }
+
+    #[test]
+    fn branch_and_loop_borrow_tracking_stays_consistent() {
+        let if_borrow_merged = r#"
+(struct Point [x: i32, y: i32])
+
+(defn touch [r: (Ref Point)] -> i32
+  (field r x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (do
+      (if true (touch (borrow p)) 0)
+      (set! p (Point 5 6))
+      0)))
+"#;
+        let err = check_src(if_borrow_merged)
+            .expect_err("temporary borrow in an if branch should stay active after the if");
+        match err {
+            TypeError::AssignWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected AssignWhileBorrowed, got {other:?}"),
+        }
+
+        let if_scoped_ref_clears = r#"
+(struct Point [x: i32, y: i32])
+
+(defn touch [r: (Ref Point)] -> i32
+  (field r x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (do
+      (if true
+        (let [r: (Ref Point) (borrow p)] (touch r))
+        (field p x))
+      (set! p (Point 5 6))
+      (field p x))))
+"#;
+        assert!(check_src(if_scoped_ref_clears).is_ok());
+
+        let match_borrow_merged = r#"
+(struct Point [x: i32, y: i32])
+(enum Opt None Some i32)
+
+(defn touch [r: (Ref Point)] -> i32
+  (field r x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)
+        o: Opt (Some 1)]
+    (do
+      (match o
+        (None 0)
+        (Some n (touch (borrow p))))
+      (set! p (Point 5 6))
+      0)))
+"#;
+        let err = check_src(match_borrow_merged)
+            .expect_err("temporary borrow in a match arm should stay active after the match");
+        match err {
+            TypeError::AssignWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected AssignWhileBorrowed, got {other:?}"),
+        }
+
+        let loop_borrow_clears = r#"
+(struct Point [x: i32, y: i32])
+
+(defn touch [r: (Ref Point)] -> i32
+  (field r x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)
+        i: i32 0]
+    (do
+      (while (< i 1)
+        (do
+          (touch (borrow p))
+          (set! i (+ i 1))))
+      (set! p (Point 5 6))
+      (field p x))))
+"#;
+        assert!(check_src(loop_borrow_clears).is_ok());
     }
 
     #[test]

@@ -1,0 +1,20 @@
+; A Ref local borrow ends with its let scope; the source can then be mutated or moved.
+;;! stdout: ok: borrow-scope
+;;! exit: 0
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 3 4)]
+    (if (= (let [r: (Ref Point) (borrow p)]
+             (field r x))
+           3)
+      (do
+        (let [r: (Ref Point) (borrow p)]
+          (field r y))
+        (set! p (Point 5 6))
+        (let [q: Point p]
+          (if (= (field q y) 6)
+            (do (println "ok: borrow-scope") 0)
+            (do (println "FAIL: borrow-scope") 1))))
+      (do (println "FAIL: borrow-scope") 1))))
