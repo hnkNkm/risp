@@ -68,6 +68,7 @@ fn emit_llvm_is_deterministic_for_strings_and_generics() {
     assert_deterministic(&examples.join("str_eq.rsp"), 4);
     assert_deterministic(&examples.join("generics_id.rsp"), 4);
     assert_deterministic(&examples.join("list_box.rsp"), 4);
+    assert_deterministic(&examples.join("vec_str.rsp"), 4);
 }
 
 #[test]

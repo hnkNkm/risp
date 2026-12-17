@@ -1,0 +1,48 @@
+; Vec<str>: refcounted elements, retain on vget, release on Vec/struct drop.
+;;! stdout: first=alpha
+;;! stdout: second=beta-gamma
+;;! stdout: len=2
+;;! stdout: eq=true
+;;! stdout: temp=hello-world
+;;! stdout: struct-second=right
+;;! stdout: struct-drop=ok
+;;! exit: 0
+
+(struct Names [items: (Vec str)])
+
+(defn make-names [] -> Names
+  (let [items: (Vec str) (vec str)]
+    (do
+      (vpush! items (str-concat "le" "ft"))
+      (vpush! items (str-concat "ri" "ght"))
+      (Names items))))
+
+(defn names-second [n: Names] -> str
+  (vget (field n items) 1))
+
+(defn temp-first [] -> str
+  (let [v: (Vec str) (vec str)]
+    (do
+      (vpush! v (str-concat "hello" "-world"))
+      (vget v 0))))
+
+(defn main [] -> i32
+  (let [v: (Vec str) (vec str)
+        prefix: str "beta"
+        keep: Names (make-names)
+        moved: Names (make-names)]
+    (do
+      (vpush! v "alpha")
+      (vpush! v (str-concat prefix "-gamma"))
+      (println (str-concat "first=" (vget v 0)))
+      (println (str-concat "second=" (vget v 1)))
+      (print "len=")
+      (println (vlen v))
+      (if (and (= (vget v 0) "alpha") (!= (vget v 1) "beta"))
+        (println "eq=true")
+        (println "eq=false"))
+      (println (str-concat "temp=" (temp-first)))
+      (print "struct-second=")
+      (println (names-second moved))
+      (println "struct-drop=ok")
+      0)))

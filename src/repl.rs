@@ -43,11 +43,11 @@ unsafe extern "C" {
     fn risp_box_alloc(size: usize) -> *mut c_void;
     fn risp_box_free(p: *mut c_void);
 
-    fn risp_vec_i32_new() -> *mut c_void;
-    fn risp_vec_i32_push(v: *mut c_void, x: i32);
-    fn risp_vec_i32_get(v: *mut c_void, idx: i32) -> i32;
-    fn risp_vec_i32_len(v: *mut c_void) -> i32;
-    fn risp_vec_i32_free(v: *mut c_void);
+    fn risp_vec_new(elem_size: usize) -> *mut c_void;
+    fn risp_vec_push_slot(v: *mut c_void) -> *mut c_void;
+    fn risp_vec_get_ptr(v: *mut c_void, idx: i32) -> *mut c_void;
+    fn risp_vec_len(v: *mut c_void) -> i32;
+    fn risp_vec_free_raw(v: *mut c_void);
 
     fn risp_rc_alloc(payload_size: usize) -> *mut c_void;
     fn risp_rc_retain(payload: *mut c_void) -> *mut c_void;
@@ -325,11 +325,11 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
     map("risp_box_alloc", risp_box_alloc as *const () as usize);
     map("risp_box_free", risp_box_free as *const () as usize);
 
-    map("risp_vec_i32_new", risp_vec_i32_new as *const () as usize);
-    map("risp_vec_i32_push", risp_vec_i32_push as *const () as usize);
-    map("risp_vec_i32_get", risp_vec_i32_get as *const () as usize);
-    map("risp_vec_i32_len", risp_vec_i32_len as *const () as usize);
-    map("risp_vec_i32_free", risp_vec_i32_free as *const () as usize);
+    map("risp_vec_new", risp_vec_new as *const () as usize);
+    map("risp_vec_push_slot", risp_vec_push_slot as *const () as usize);
+    map("risp_vec_get_ptr", risp_vec_get_ptr as *const () as usize);
+    map("risp_vec_len", risp_vec_len as *const () as usize);
+    map("risp_vec_free_raw", risp_vec_free_raw as *const () as usize);
 
     map("risp_rc_alloc", risp_rc_alloc as *const () as usize);
     map("risp_rc_retain", risp_rc_retain as *const () as usize);

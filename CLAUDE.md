@@ -49,13 +49,14 @@ lint / format: `cargo clippy` / `cargo fmt`。
 | MacroExpand | `src/macroexpand.rs` | 型検査前に展開。引数を先に展開し、テンプレート導入の `let`/`match` 束縛を gensym で衛生化（自由識別子は呼び出し側解決）。重複引数・名前衝突・arity・`set!` 対象・展開深さを検証 |
 | TypeCk | `src/typeck.rs` | 型検査 + 所有権/借用検査 + 予約名/unit値位置/重複引数/前方参照/main シグネチャ/単相化上限の検証。builtin の分岐は `check_call` |
 | Codegen | `src/codegen.rs` | 最大のファイル。IR 生成 + drop/retain + TCO。HashMap 走査に依存する IR 生成順（drop 関数本体など）はソートして決定的にする |
-| ランタイム | `runtime/risp_rt.{c,h}` | `risp_str_*` / `risp_rc_*` / `risp_vec_i32_*` / `risp_box_*` / 配列境界・算術失敗・飽和キャスト。build.rs が cc でビルドしリンク |
+| ランタイム | `runtime/risp_rt.{c,h}` | `risp_str_*` / `risp_rc_*` / `risp_vec_*`（型消去 Vec） / `risp_box_*` / 配列境界・算術失敗・飽和キャスト。build.rs が cc でビルドしリンク |
 | 診断 | `src/diagnostic.rs` | UTF-8 文字数ベースの行・列・キャレット表示（複数行スパンは先頭行末尾で clamp、EOF は最終行末尾） |
 | REPL | `src/repl.rs` | inkwell の JIT。定義蓄積・コメント考慮の複数行処理・非表示ラッパーで検証後、表示可能なら `println` ラッパーを実行（不可なら非表示ラッパーで副作用実行） |
 
 ### メモリ管理（typeck と codegen をまたぐ）
 
 - Copy 型: 数値 / bool / Array / str / Rc / Weak / unit（str/Rc/Weak は使用時 retain）。ムーブ型: `Named`(struct/enum) / `Box` / `Vec` — typeck の `is_move_type` と `Local.moved` フラグで検査
+- `Vec` 要素型は `i32` / `i64` / `f32` / `f64` / `bool` / `str`（`Type::is_vec_elem_allowed` で typeck と ADT フィールド検証を共有）。codegen は要素の LLVM サイズを `risp_vec_new` に渡し、型付きスロットへ store/load する。`str` 要素は `vget` で retain し（一時 Vec の drop より前）、`Vec` の drop では全要素を release してから `risp_vec_free_raw` を呼ぶ。`Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` 要素は未対応（Box/Named/Vec は将来の `vpop!`/`vget-ref` API 待ち、`Rc`/`Weak` は後続）
 - codegen 側の機構: `needs_drop` / `emit_drop` / `emit_retain` / `store_owned` / `load_owned`（Move=take で alloca を zero、Place=観測のみ）。再帰 enum は `emit_drop_fn_bodies` が名前付き drop 関数を生成してコンパイル時再帰を回避
 - `(Ref T)`（表示は `&T`、パーサ構文は `(Ref T)` のみ）は関数から返せず、ADT フィールド/グローバルにも置けない（延命禁止の制限付き保証）
 - 型・名前検証: 予約名（builtin / special form / 型キーワード / `__`・`risp_` 接頭辞）は定義・trait/impl メソッド名で拒否。`unit` は値位置（引数・`let` 束縛・ADT フィールド/ペイロード・ラッパー内側・ジェネリクス型引数・trait impl 対象）で拒否し、戻り値/式結果は可。引数・フィールド・variant の重複を拒否し、struct/enum の前方参照は宣言先行登録の 2 パスで解決。`main` は `[] -> i32` 必須で実際のシグネチャを診断に含める

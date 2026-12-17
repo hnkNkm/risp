@@ -229,31 +229,34 @@ impl<'ctx> Codegen<'ctx> {
             self.module.add_function("risp_box_free", box_free_ty, None),
         );
 
-        // Vec i32
-        let vec_new_ty = i8ptr_ty.fn_type(&[], false);
+        // Generic Vec (type-erased elements)
+        let vec_new_ty = i8ptr_ty.fn_type(&[i64_ty.into()], false);
         self.fns.insert(
-            "risp_vec_i32_new".into(),
-            self.module.add_function("risp_vec_i32_new", vec_new_ty, None),
+            "risp_vec_new".into(),
+            self.module.add_function("risp_vec_new", vec_new_ty, None),
         );
-        let vec_push_ty = void_ty.fn_type(&[i8ptr_ty.into(), i32_ty.into()], false);
+        let vec_push_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
-            "risp_vec_i32_push".into(),
-            self.module.add_function("risp_vec_i32_push", vec_push_ty, None),
+            "risp_vec_push_slot".into(),
+            self.module
+                .add_function("risp_vec_push_slot", vec_push_ty, None),
         );
-        let vec_get_ty = i32_ty.fn_type(&[i8ptr_ty.into(), i32_ty.into()], false);
+        let vec_get_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into(), i32_ty.into()], false);
         self.fns.insert(
-            "risp_vec_i32_get".into(),
-            self.module.add_function("risp_vec_i32_get", vec_get_ty, None),
+            "risp_vec_get_ptr".into(),
+            self.module
+                .add_function("risp_vec_get_ptr", vec_get_ty, None),
         );
         let vec_len_ty = i32_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
-            "risp_vec_i32_len".into(),
-            self.module.add_function("risp_vec_i32_len", vec_len_ty, None),
+            "risp_vec_len".into(),
+            self.module.add_function("risp_vec_len", vec_len_ty, None),
         );
         let vec_free_ty = void_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
-            "risp_vec_i32_free".into(),
-            self.module.add_function("risp_vec_i32_free", vec_free_ty, None),
+            "risp_vec_free_raw".into(),
+            self.module
+                .add_function("risp_vec_free_raw", vec_free_ty, None),
         );
 
         // Generic Rc / Weak
@@ -781,7 +784,7 @@ impl<'ctx> Codegen<'ctx> {
         match ty {
             Type::Str => self.rt_str_release(v.into_pointer_value()),
             Type::Box(inner) => self.emit_drop_box(v.into_pointer_value(), inner),
-            Type::Vec { .. } => self.emit_drop_vec(v.into_pointer_value()),
+            Type::Vec { elem } => self.emit_drop_vec(v.into_pointer_value(), elem),
             Type::Rc(inner) => self.emit_drop_rc(v.into_pointer_value(), inner),
             Type::Weak(_) => self.emit_drop_weak(v.into_pointer_value()),
             Type::Named(n) if self.drop_fns.contains_key(n) => {
@@ -801,10 +804,100 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    fn emit_drop_vec(&self, p: PointerValue<'ctx>) -> Result<(), CodegenError> {
-        let f = self.fns["risp_vec_i32_free"];
+    fn emit_drop_vec(
+        &self,
+        p: PointerValue<'ctx>,
+        elem_ty: &Type,
+    ) -> Result<(), CodegenError> {
+        if self.needs_drop(elem_ty) {
+            let fv = self
+                .builder
+                .get_insert_block()
+                .unwrap()
+                .get_parent()
+                .unwrap();
+            let cond_bb = self.context.append_basic_block(fv, "drop.vec.cond");
+            let body_bb = self.context.append_basic_block(fv, "drop.vec.body");
+            let end_bb = self.context.append_basic_block(fv, "drop.vec.end");
+            let i32_ty = self.context.i32_type();
+            let idx_ptr = self.create_entry_alloca(fv, "drop.vec.idx", &Type::I32);
+            self.builder
+                .build_store(idx_ptr, i32_ty.const_zero())
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            self.builder
+                .build_unconditional_branch(cond_bb)
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+            self.builder.position_at_end(cond_bb);
+            let len_fn = self.fns["risp_vec_len"];
+            let len_call = self
+                .builder
+                .build_call(len_fn, &[p.into()], "vec.len")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            let len = len_call
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal("vec_len".into()))?
+                .into_int_value();
+            let idx = self
+                .builder
+                .build_load(i32_ty, idx_ptr, "vec.idx")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?
+                .into_int_value();
+            let cond = self
+                .builder
+                .build_int_compare(IntPredicate::SLT, idx, len, "vec.idx.lt")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            self.builder
+                .build_conditional_branch(cond, body_bb, end_bb)
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+            self.builder.position_at_end(body_bb);
+            let idx = self
+                .builder
+                .build_load(i32_ty, idx_ptr, "vec.idx.cur")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?
+                .into_int_value();
+            let get_fn = self.fns["risp_vec_get_ptr"];
+            let slot_call = self
+                .builder
+                .build_call(get_fn, &[p.into(), idx.into()], "vec.elem.ptr")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            let slot_ptr = slot_call
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| CodegenError::Internal("vec_get_ptr".into()))?
+                .into_pointer_value();
+            let bt = self.llvm_basic(elem_ty);
+            let elem_v = self
+                .builder
+                .build_load(bt, slot_ptr, "vec.elem")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            self.emit_drop(elem_v, elem_ty)?;
+            // `emit_drop` may have created branches and re-positioned the
+            // builder; reload the index from the entry alloca so the current
+            // block always has a dominating value.
+            let idx = self
+                .builder
+                .build_load(i32_ty, idx_ptr, "vec.idx.inc.base")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?
+                .into_int_value();
+            let next = self
+                .builder
+                .build_int_add(idx, i32_ty.const_int(1, false), "vec.idx.next")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            self.builder
+                .build_store(idx_ptr, next)
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+            self.builder
+                .build_unconditional_branch(cond_bb)
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+            self.builder.position_at_end(end_bb);
+        }
+        let free_fn = self.fns["risp_vec_free_raw"];
         self.builder
-            .build_call(f, &[p.into()], "vec.free")
+            .build_call(free_fn, &[p.into()], "vec.free")
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
         Ok(())
     }
@@ -1488,23 +1581,26 @@ impl<'ctx> Codegen<'ctx> {
                 Ok(Some(self.emit_array_lit(elem_ty, elems)?.into()))
             }
             ExprKind::BoxOf { expr } => Ok(Some(self.emit_box_of(expr)?)),
-            ExprKind::VecNew { .. } => Ok(Some(self.emit_vec_new()?)),
+            ExprKind::VecNew { elem_ty } => Ok(Some(self.emit_vec_new(elem_ty)?)),
             ExprKind::Field { base, field } => Ok(Some(self.emit_field(base, field)?)),
             ExprKind::Match { scrutinee, arms } => self.emit_match(scrutinee, arms, &ty),
             ExprKind::Call { callee, args } => self.emit_call(callee, args, &ty),
         }
     }
 
-    fn emit_vec_new(&self) -> Result<BasicValueEnum<'ctx>, CodegenError> {
-        let f = self.fns["risp_vec_i32_new"];
+    fn emit_vec_new(&self, elem_ty: &Type) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        let bt = self.llvm_basic(elem_ty);
+        let size = bt
+            .size_of()
+            .ok_or_else(|| CodegenError::Internal("vec elem size_of".into()))?;
+        let f = self.fns["risp_vec_new"];
         let call = self
             .builder
-            .build_call(f, &[], "vec.new")
+            .build_call(f, &[size.into()], "vec.new")
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-        Ok(call
-            .try_as_basic_value()
+        call.try_as_basic_value()
             .basic()
-            .ok_or_else(|| CodegenError::Internal("vec_new".into()))?)
+            .ok_or_else(|| CodegenError::Internal("vec_new".into()))
     }
 
     /// Emit a place load for `e` when it is a local Var; otherwise a consuming temp.
@@ -1527,60 +1623,86 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn emit_vpush(&mut self, args: &[Expr]) -> Result<(), CodegenError> {
+        let vec_ty = Self::expr_ty(&args[0])?.clone();
         let (vec_v, owned) = self.emit_place_arg(&args[0])?;
         let x = self
             .emit_expr(&args[1])?
-            .ok_or_else(|| CodegenError::Internal("vpush val".into()))?
-            .into_int_value();
-        let f = self.fns["risp_vec_i32_push"];
+            .ok_or_else(|| CodegenError::Internal("vpush val".into()))?;
+        let f = self.fns["risp_vec_push_slot"];
+        let call = self
+            .builder
+            .build_call(f, &[vec_v.into_pointer_value().into()], "vpush.slot")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let slot_ptr = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("vec_push_slot".into()))?
+            .into_pointer_value();
         self.builder
-            .build_call(f, &[vec_v.into_pointer_value().into(), x.into()], "vpush")
+            .build_store(slot_ptr, x)
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
         if owned {
-            let ty = Self::expr_ty(&args[0])?.clone();
-            self.emit_drop(vec_v, &ty)?;
+            self.emit_drop(vec_v, &vec_ty)?;
         }
         Ok(())
     }
 
     fn emit_vget(&mut self, args: &[Expr]) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        let vec_ty = Self::expr_ty(&args[0])?.clone();
+        let Type::Vec { elem } = &vec_ty else {
+            return Err(CodegenError::Internal("vget on non-Vec".into()));
+        };
+        let elem_ty = (**elem).clone();
         let (vec_v, owned) = self.emit_place_arg(&args[0])?;
         let idx = self
             .emit_expr(&args[1])?
             .ok_or_else(|| CodegenError::Internal("vget idx".into()))?
             .into_int_value();
-        let f = self.fns["risp_vec_i32_get"];
+        let f = self.fns["risp_vec_get_ptr"];
         let call = self
             .builder
             .build_call(
                 f,
                 &[vec_v.into_pointer_value().into(), idx.into()],
-                "vget",
+                "vget.ptr",
             )
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-        if owned {
-            let ty = Self::expr_ty(&args[0])?.clone();
-            self.emit_drop(vec_v, &ty)?;
-        }
-        Ok(call
+        let slot_ptr = call
             .try_as_basic_value()
             .basic()
-            .ok_or_else(|| CodegenError::Internal("vget".into()))?)
+            .ok_or_else(|| CodegenError::Internal("vec_get_ptr".into()))?
+            .into_pointer_value();
+        let bt = self.llvm_basic(&elem_ty);
+        let loaded = self
+            .builder
+            .build_load(bt, slot_ptr, "vget")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        // Refcounted elements (currently `str`) are returned with +1 ownership;
+        // retain before dropping a temporary Vec so the loaded value survives.
+        let result = if self.needs_drop(&elem_ty) && !is_move_type(&elem_ty) {
+            self.emit_retain(loaded, &elem_ty)?
+        } else {
+            loaded
+        };
+        if owned {
+            self.emit_drop(vec_v, &vec_ty)?;
+        }
+        Ok(result)
     }
 
     fn emit_vlen(
         &mut self,
         args: &[Expr],
     ) -> Result<inkwell::values::IntValue<'ctx>, CodegenError> {
+        let vec_ty = Self::expr_ty(&args[0])?.clone();
         let (vec_v, owned) = self.emit_place_arg(&args[0])?;
-        let f = self.fns["risp_vec_i32_len"];
+        let f = self.fns["risp_vec_len"];
         let call = self
             .builder
             .build_call(f, &[vec_v.into_pointer_value().into()], "vlen")
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
         if owned {
-            let ty = Self::expr_ty(&args[0])?.clone();
-            self.emit_drop(vec_v, &ty)?;
+            self.emit_drop(vec_v, &vec_ty)?;
         }
         Ok(call
             .try_as_basic_value()

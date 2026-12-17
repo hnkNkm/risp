@@ -277,10 +277,6 @@ fn is_move_type(ty: &Type) -> bool {
     matches!(ty, Type::Named(_) | Type::Box(_) | Type::Vec { .. })
 }
 
-fn is_vec_elem_ok(ty: &Type) -> bool {
-    matches!(ty, Type::I32)
-}
-
 fn named_struct_of(ty: &Type) -> Option<&str> {
     match ty {
         Type::Named(n) => Some(n.as_str()),
@@ -937,7 +933,7 @@ impl TypeCk {
                 self.resolve_type(inner, span)
             }
             Type::Vec { elem } => {
-                if !is_vec_elem_ok(elem) {
+                if !elem.is_vec_elem_allowed() {
                     return Err(TypeError::BadOperand {
                         op: "Vec".into(),
                         ty: elem.as_ref().clone(),
@@ -971,7 +967,7 @@ impl TypeCk {
                 self.resolve_type_with_params(inner, span, type_params)
             }
             Type::Vec { elem } => {
-                if !is_vec_elem_ok(elem) {
+                if !elem.is_vec_elem_allowed() {
                     return Err(TypeError::BadOperand {
                         op: "Vec".into(),
                         ty: elem.as_ref().clone(),
@@ -1293,7 +1289,7 @@ impl TypeCk {
             }
             ExprKind::VecNew { elem_ty } => {
                 self.resolve_type(elem_ty, span)?;
-                if !is_vec_elem_ok(elem_ty) {
+                if !elem_ty.is_vec_elem_allowed() {
                     return Err(TypeError::BadOperand {
                         op: "vec".into(),
                         ty: elem_ty.clone(),
@@ -2318,6 +2314,105 @@ mod tests {
     fn check_src(src: &str) -> Result<(), TypeError> {
         let mut prog = parser::parse(src).expect("parse");
         TypeCk::new().check(&mut prog)
+    }
+
+    #[test]
+    fn vec_elements_allow_scalars_and_str() {
+        for (ty, ctor) in [
+            ("i32", "i32"),
+            ("i64", "i64"),
+            ("f32", "f32"),
+            ("f64", "f64"),
+            ("bool", "bool"),
+            ("str", "str"),
+        ] {
+            let src = format!(
+                "(defn main [] -> i32 (let [v: (Vec {ty}) (vec {ctor})] 0))"
+            );
+            assert!(check_src(&src).is_ok(), "type {ty} should be allowed: {src}");
+        }
+        let src = r#"
+(struct Holder [items: (Vec str)])
+(enum MaybeNames None Names (Vec str))
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec str))
+        m: MaybeNames (Names (vec str))]
+    0))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn vec_elements_reject_move_nested_and_unit_types() {
+        let cases = [
+            ("box", "(Box i32)"),
+            ("named", "Point"),
+            ("ref", "(Ref Point)"),
+            ("array", "(Array i32 2)"),
+            ("unit", "unit"),
+            ("vec", "(Vec i32)"),
+        ];
+        for (label, ty) in cases {
+            let src = format!(
+                r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec {ty}) (vec {ty})]
+    0))
+"#
+            );
+            let err = check_src(&src).expect_err(label);
+            assert!(
+                matches!(err, TypeError::BadOperand { ref op, .. } if op == "Vec" || op == "vec"),
+                "{label}: unexpected error {err:?}"
+            );
+        }
+
+        let ctor = r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec (Box i32))]
+    0))
+"#;
+        match check_src(ctor).expect_err("invalid vec constructor elem") {
+            TypeError::BadOperand { op, .. } => assert_eq!(op, "vec"),
+            other => panic!("expected BadOperand, got {other:?}"),
+        }
+
+        let generic = r#"
+(defn f [T] [v: (Vec T)] -> i32 0)
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(generic).expect_err("generic Vec T");
+        assert!(
+            matches!(err, TypeError::BadOperand { .. }),
+            "unexpected error {err:?}"
+        );
+
+        let field = r#"
+(struct Point [x: i32])
+(struct Bad [items: (Vec (Box i32))])
+(defn main [] -> i32 0)
+"#;
+        assert!(
+            matches!(
+                check_src(field).expect_err("struct field Vec Box"),
+                TypeError::BadAdtField(_, _)
+            ),
+            "struct field should reject Vec Box via BadAdtField"
+        );
+
+        let payload = r#"
+(struct Point [x: i32])
+(enum Bad None Boxed (Vec Point))
+(defn main [] -> i32 0)
+"#;
+        assert!(
+            matches!(
+                check_src(payload).expect_err("enum payload Vec Point"),
+                TypeError::BadAdtField(_, _)
+            ),
+            "enum payload should reject Vec Point via BadAdtField"
+        );
     }
 
     #[test]
