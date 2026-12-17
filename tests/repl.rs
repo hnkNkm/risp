@@ -168,6 +168,16 @@ fn repl_piped_runtime_ops() {
         .unwrap();
         writeln!(
             stdin,
+            "(let [v: (Vec i64) (vec i64)] (do (vpush! v 5000000000i64) (vget v 0)))"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"(let [v: (Vec str) (vec str)] (do (vpush! v (str-concat "vec" "-str")) (if (= (vlen v) 1) (str-concat (vget v 0) "-ok") "bad")))"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
             "(let [a: (Rc i32) (rc 1)] (rc-is-null (upgrade (downgrade a))))"
         )
         .unwrap();
@@ -194,6 +204,8 @@ fn repl_piped_runtime_ops() {
         "true",
         "9",
         "7",
+        "5000000000",
+        "vec-str-ok",
         "false",
         "1.5",
         "3.5",

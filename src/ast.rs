@@ -38,7 +38,7 @@ pub enum Type {
     Ref(Box<Type>),
     /// Unique heap box. Written `(Box T)`.
     Box(Box<Type>),
-    /// Dynamic vector. Written `(Vec T)`. MVP: elem `i32` only.
+    /// Dynamic vector. Written `(Vec T)`. Elements are copy scalars or refcounted `str`.
     Vec { elem: Box<Type> },
     /// Shared ownership. Written `(Rc T)`.
     Rc(Box<Type>),
@@ -75,6 +75,14 @@ impl Type {
         )
     }
 
+    /// Vec elements support copy scalars and refcounted `str`.
+    /// Move/refcounted-nested elements (`Box`/`Named`/`Vec`/`Ref`/`Array`) and
+    /// `unit` are rejected until a `vpop!`/`vget-ref` API lands (`Rc`/`Weak`
+    /// can follow later).
+    pub fn is_vec_elem_allowed(&self) -> bool {
+        self.is_array_elem_allowed() || matches!(self, Type::Str)
+    }
+
     /// Fields / enum payloads in ADTs.
     /// Allows primitives, `str`, `Box`/`Rc`/`Weak`/`Vec` (inners may be `Named` for recursion).
     pub fn is_adt_field_allowed(&self) -> bool {
@@ -85,9 +93,7 @@ impl Type {
             Type::Box(inner) | Type::Rc(inner) | Type::Weak(inner) => {
                 inner.is_adt_field_allowed() || matches!(inner.as_ref(), Type::Named(_))
             }
-            Type::Vec { elem } => {
-                elem.is_array_elem_allowed() || matches!(elem.as_ref(), Type::Str)
-            }
+            Type::Vec { elem } => elem.is_vec_elem_allowed(),
             _ => false,
         }
     }

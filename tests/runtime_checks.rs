@@ -213,6 +213,69 @@ fn integer_division_still_works() {
     assert_eq!(stdout.trim(), "ok");
 }
 
+fn assert_vec_failure(tag: &str, src: &str, expected_detail: &str) {
+    let (success, _, stdout, stderr) = build_and_run(tag, src);
+    assert!(
+        !success,
+        "{tag}: expected runtime abort, stdout={stdout:?}, stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("risp runtime error") && stderr.contains(expected_detail),
+        "{tag}: unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn vget_out_of_bounds_aborts() {
+    let negative = r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 10)
+      (vpush! v 20)
+      (vpush! v 30)
+      (vget v -1))))
+"#;
+    assert_vec_failure(
+        "vget-negative",
+        negative,
+        "vector index -1 out of bounds for vector of length 3",
+    );
+
+    let too_large = r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 10)
+      (vpush! v 20)
+      (vpush! v 30)
+      (vget v 3))))
+"#;
+    assert_vec_failure(
+        "vget-too-large",
+        too_large,
+        "vector index 3 out of bounds for vector of length 3",
+    );
+}
+
+#[test]
+fn in_bounds_vector_ops_still_work() {
+    let src = r#"
+(defn main [] -> i32
+  (let [v: (Vec i64) (vec i64)]
+    (do
+      (vpush! v 10i64)
+      (vpush! v 20i64)
+      (if (and (= (vlen v) 2) (= (vget v 1) 20i64))
+        (do (println "ok") 0)
+        1))))
+"#;
+    let (success, code, stdout, stderr) = build_and_run("vec-in-bounds", src);
+    assert!(success, "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout.trim(), "ok");
+}
+
 #[test]
 fn in_bounds_array_access_still_works() {
     let src = r#"

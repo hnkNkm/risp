@@ -1,5 +1,6 @@
 #include "risp_rt.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,53 +158,77 @@ void risp_box_free(void *p) {
     free(p);
 }
 
-/* ---- Vec i32 ---- */
+/* ---- Generic Vec (unique owned, type-erased elements) ---- */
 
-struct RispVecI32 {
-    int len;
-    int cap;
-    int *data;
+struct RispVec {
+    size_t len;
+    size_t cap;
+    size_t elem_size;
+    unsigned char *data;
 };
 
-RispVecI32 *risp_vec_i32_new(void) {
-    RispVecI32 *v = (RispVecI32 *)malloc(sizeof(RispVecI32));
+static void risp_vec_fail(const char *msg) {
+    fprintf(stderr, "risp runtime error: %s\n", msg);
+    abort();
+}
+
+RispVec *risp_vec_new(size_t elem_size) {
+    if (elem_size == 0) {
+        risp_vec_fail("vector element size must be greater than zero");
+    }
+    RispVec *v = (RispVec *)malloc(sizeof(RispVec));
     if (!v) {
-        abort();
+        risp_vec_fail("out of memory allocating vector");
     }
     v->len = 0;
     v->cap = 0;
+    v->elem_size = elem_size;
     v->data = NULL;
     return v;
 }
 
-void risp_vec_i32_push(RispVecI32 *v, int x) {
+void *risp_vec_push_slot(RispVec *v) {
     if (!v) {
-        abort();
+        risp_vec_fail("cannot push to a null vector");
     }
     if (v->len >= v->cap) {
-        int ncap = v->cap == 0 ? 4 : v->cap * 2;
-        int *nd = (int *)realloc(v->data, (size_t)ncap * sizeof(int));
+        if (v->cap > (size_t)INT_MAX / 2) {
+            risp_vec_fail("vector capacity overflow");
+        }
+        size_t ncap = v->cap == 0 ? 4 : v->cap * 2;
+        if (v->elem_size > SIZE_MAX / ncap) {
+            risp_vec_fail("vector allocation size overflow");
+        }
+        unsigned char *nd = (unsigned char *)realloc(v->data, ncap * v->elem_size);
         if (!nd) {
-            abort();
+            risp_vec_fail("out of memory growing vector");
         }
         v->data = nd;
         v->cap = ncap;
     }
-    v->data[v->len++] = x;
+    void *slot = v->data + v->len * v->elem_size;
+    v->len++;
+    return slot;
 }
 
-int risp_vec_i32_get(RispVecI32 *v, int idx) {
-    if (!v || idx < 0 || idx >= v->len) {
+int risp_vec_len(RispVec *v) {
+    return v ? (int)v->len : 0;
+}
+
+void *risp_vec_get_ptr(RispVec *v, int idx) {
+    if (!v || idx < 0 || (size_t)idx >= v->len) {
+        fprintf(
+            stderr,
+            "risp runtime error: vector index %d out of bounds for vector of length %d\n",
+            idx,
+            risp_vec_len(v)
+        );
         abort();
     }
-    return v->data[idx];
+    return v->data + (size_t)idx * v->elem_size;
 }
 
-int risp_vec_i32_len(RispVecI32 *v) {
-    return v ? v->len : 0;
-}
-
-void risp_vec_i32_free(RispVecI32 *v) {
+void risp_vec_free_raw(RispVec *v) {
     if (!v) {
         return;
     }

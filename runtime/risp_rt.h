@@ -53,15 +53,30 @@ void *risp_box_alloc(size_t size);
 /** Free a box pointer; no-op when `p` is NULL. */
 void risp_box_free(void *p);
 
-/* ---- Vec i32 (unique owned) ---- */
+/* ---- Generic Vec (unique owned, type-erased elements) ----
+ *
+ * The codegen passes the LLVM size of the element type to `risp_vec_new` and
+ * stores/loads elements through the pointers returned by push/get. Element
+ * drops (e.g. refcounted `str` elements) are emitted by codegen before
+ * `risp_vec_free_raw`, which only releases the vector buffer and header.
+ */
 
-typedef struct RispVecI32 RispVecI32;
+typedef struct RispVec RispVec;
 
-RispVecI32 *risp_vec_i32_new(void);
-void risp_vec_i32_push(RispVecI32 *v, int x);
-int risp_vec_i32_get(RispVecI32 *v, int idx);
-int risp_vec_i32_len(RispVecI32 *v);
-void risp_vec_i32_free(RispVecI32 *v);
+/** Allocate an empty vector with `elem_size` bytes per element (aborts on bad size/OOM). */
+RispVec *risp_vec_new(size_t elem_size);
+
+/** Ensure capacity, append an uninitialized slot, and return a pointer to it. */
+void *risp_vec_push_slot(RispVec *v);
+
+/** Return a pointer to element `idx`; aborts on NULL vector or out-of-bounds index. */
+void *risp_vec_get_ptr(RispVec *v, int idx);
+
+/** Number of elements (0 for NULL). */
+int risp_vec_len(RispVec *v);
+
+/** Free the vector buffer and header only; does not drop elements. */
+void risp_vec_free_raw(RispVec *v);
 
 /* ---- Generic Rc / Weak ----
  *
