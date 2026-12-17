@@ -1059,20 +1059,25 @@ impl TypeCk {
                 Type::Unit
             }
             ExprKind::While { cond, body } => {
+                let snapshot = snapshot_moved(env);
                 let cond_span = cond.span;
                 let ct = self.check_expr(cond, env, UseMode::Move)?;
                 expect(&Type::Bool, &ct, cond_span)?;
+                reject_loop_carried_moves(&snapshot, env, cond_span)?;
                 self.loop_depth += 1;
                 let body_res = self.check_expr(body, env, UseMode::Move);
                 self.loop_depth -= 1;
-                let _ = body_res?;
+                body_res?;
+                reject_loop_carried_moves(&snapshot, env, body.span)?;
                 Type::Unit
             }
             ExprKind::Loop { body } => {
+                let snapshot = snapshot_moved(env);
                 self.loop_depth += 1;
                 let body_res = self.check_expr(body, env, UseMode::Move);
                 self.loop_depth -= 1;
-                let _ = body_res?;
+                body_res?;
+                reject_loop_carried_moves(&snapshot, env, body.span)?;
                 Type::Unit
             }
             ExprKind::Break => {
@@ -2030,6 +2035,32 @@ fn mark_place_base_moved(place: &Expr, env: &mut Env) {
     }
 }
 
+/// Snapshot each local's moved state in a deterministic order so loop checks
+/// can detect locals moved while checking a loop condition/body.
+fn snapshot_moved(env: &Env) -> Vec<(String, bool)> {
+    let mut snapshot: Vec<(String, bool)> = env
+        .iter()
+        .map(|(name, local)| (name.clone(), local.moved))
+        .collect();
+    snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+    snapshot
+}
+
+/// Reject moving a local that existed before entering a loop: the loop may run
+/// another iteration and reuse the local after it was moved.
+fn reject_loop_carried_moves(
+    snapshot: &[(String, bool)],
+    env: &Env,
+    span: Span,
+) -> Result<(), TypeError> {
+    for (name, was_moved) in snapshot {
+        if !*was_moved && env.get(name).is_some_and(|local| local.moved) {
+            return Err(TypeError::UseAfterMove(name.clone(), span));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2785,5 +2816,150 @@ mod tests {
       (+ (point-x (borrow p)) (+ (field r x) (field r y))))))
 "#;
         assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn loop_carried_move_of_outer_local_is_rejected() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "loop box",
+                r#"
+(defn main [] -> i32
+  (let [b: (Box i32) (box 1)]
+    (do
+      (loop
+        (unbox b))
+      0)))
+"#,
+                "b",
+                "(unbox b)",
+            ),
+            (
+                "while body box",
+                r#"
+(defn main [] -> i32
+  (let [b: (Box i32) (box 1), i: i32 0]
+    (do
+      (while (< i 1)
+        (unbox b))
+      0)))
+"#,
+                "b",
+                "(unbox b)",
+            ),
+            (
+                "while condition box",
+                r#"
+(defn main [] -> i32
+  (let [b: (Box i32) (box 1)]
+    (do
+      (while (= (unbox b) 0)
+        0)
+      0)))
+"#,
+                "b",
+                "(= (unbox b) 0)",
+            ),
+            (
+                "loop struct field",
+                r#"
+(struct Holder [b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (box 1))]
+    (do
+      (loop
+        (unbox (field h b)))
+      0)))
+"#,
+                "h",
+                "(unbox (field h b))",
+            ),
+            (
+                "nested inner loop",
+                r#"
+(defn main [] -> i32
+  (let [i: i32 0]
+    (do
+      (while (< i 1)
+        (let [b: (Box i32) (box 1)]
+          (do
+            (while (< i 1)
+              (unbox b))
+            (unbox b))))
+      0)))
+"#,
+                "b",
+                "(unbox b)",
+            ),
+        ];
+        for (label, src, expected_name, marker) in cases {
+            let err = check_src(src).expect_err(label);
+            match err {
+                TypeError::UseAfterMove(name, span) => {
+                    assert_eq!(&name, expected_name, "{label}: src: {src}");
+                    let expected_start = src.find(marker).unwrap();
+                    assert_eq!(
+                        span.start, expected_start,
+                        "{label}: error span should point at the loop body/condition"
+                    );
+                }
+                other => panic!("{label}: expected UseAfterMove, got {other:?}\nsrc: {src}"),
+            }
+        }
+    }
+
+    #[test]
+    fn moves_of_locals_declared_inside_loop_body_are_allowed() {
+        let cases = [
+            r#"
+(defn main [] -> i32
+  (do
+    (loop
+      (let [b: (Box i32) (box 1)]
+        (do
+          (unbox b)
+          (break))))
+    0))
+"#,
+            r#"
+(defn main [] -> i32
+  (let [i: i32 0]
+    (do
+      (while (< i 3)
+        (let [b: (Box i32) (box 1)]
+          (do
+            (set! i (+ i 1))
+            (unbox b))))
+      0)))
+"#,
+            r#"
+(defn main [] -> i32
+  (let [b: (Box i32) (box 1)]
+    (do
+      (loop
+        (let [b: (Box i32) (box 2)]
+          (unbox b)))
+      (unbox b))))
+"#,
+            r#"
+(defn main [] -> i32
+  (let [i: i32 0]
+    (do
+      (while (< i 2)
+        (let [j: i32 0]
+          (do
+            (while (< j 1)
+              (let [b: (Box i32) (box 3)]
+                (do
+                  (set! j (+ j 1))
+                  (unbox b))))
+            (set! i (+ i 1)))))
+      0)))
+"#,
+        ];
+        for src in cases {
+            assert!(check_src(src).is_ok(), "src: {src}");
+        }
     }
 }
