@@ -496,22 +496,19 @@ impl<'a> Parser<'a> {
             Token::Ident(s) => s.clone(),
             other => return Err(ParseError::Unexpected(format!("{:?}", other), start)),
         };
-        // Optional payload type: another type token that is not `)` and not a bare
-        // variant name start of next... Payload is a type (ident or (Array ...)).
-        let payload = match self.peek().map(|s| &s.tok) {
-            Some(Token::Ident(_)) | Some(Token::LParen) => {
-                // Ambiguous: next Ident could be next unit variant. Only treat as
-                // payload if it looks like a type keyword / Array / or we require
-                // payload types to be primitives / Array only — still ambiguous with
-                // variant names like `i32` (unlikely). Heuristic: if next token is a
-                // known primitive type name or `(`, parse as type; else next variant.
-                if self.peek_is_type_start() {
-                    Some(self.parse_type()?)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        // Explicit payload: `Variant: Type`. The type is required after `:`.
+        // Legacy shorthand (`Variant T` / `Variant (Box T)`): a payload starts
+        // only with a primitive type keyword or `(`; a bare identifier after a
+        // variant is always the next unit variant. Bare Named payloads (e.g.
+        // `Variant Point`) are therefore not expressible in shorthand; write
+        // `Variant: (Box Point)` for a supported Named payload.
+        let payload = if matches!(self.peek().map(|s| &s.tok), Some(Token::Colon)) {
+            self.bump();
+            Some(self.parse_type()?)
+        } else if self.peek_is_legacy_payload_start() {
+            Some(self.parse_type()?)
+        } else {
+            None
         };
         let end = self
             .toks
@@ -525,7 +522,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn peek_is_type_start(&self) -> bool {
+    /// Start of a legacy shorthand enum payload (no `:`): a primitive type
+    /// keyword or `(`. Bare identifiers are never payload starts here — they
+    /// begin the next unit variant. Use explicit `Variant: Type` to annotate a
+    /// Named payload (for ADT-valid payloads, wrap it in Box/Rc/Weak).
+    fn peek_is_legacy_payload_start(&self) -> bool {
         match self.peek().map(|s| &s.tok) {
             Some(Token::LParen) => true,
             Some(Token::Ident(s)) => matches!(
@@ -1280,6 +1281,79 @@ mod tests {
                 other => panic!("expected Call, got {other:?}"),
             },
             other => panic!("expected Function, got {other:?}"),
+        }
+    }
+
+    fn parse_enum(src: &str) -> EnumDef {
+        let prog = parse(src).unwrap();
+        match prog.items.into_iter().next().unwrap() {
+            TopLevel::Enum(e) => e,
+            other => panic!("expected Enum, got {other:?}"),
+        }
+    }
+
+    fn variant_summary(e: &EnumDef) -> Vec<(&str, Option<&Type>)> {
+        e.variants
+            .iter()
+            .map(|v| (v.name.as_str(), v.payload.as_ref()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_enum_unit_variants() {
+        let e = parse_enum("(enum Color Red Green Blue)");
+        assert_eq!(
+            variant_summary(&e),
+            vec![("Red", None), ("Green", None), ("Blue", None)]
+        );
+    }
+
+    #[test]
+    fn parse_enum_legacy_primitive_and_wrapped_payloads() {
+        let opt = parse_enum("(enum Opt None Some i32)");
+        assert_eq!(
+            variant_summary(&opt),
+            vec![("None", None), ("Some", Some(&Type::I32))]
+        );
+
+        let list = parse_enum("(enum List Nil Cons (Box List))");
+        assert_eq!(
+            variant_summary(&list),
+            vec![
+                ("Nil", None),
+                ("Cons", Some(&Type::Box(Box::new(Type::Named("List".into())))))
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_enum_explicit_payloads() {
+        let named = parse_enum("(enum E A: Point B)");
+        assert_eq!(
+            variant_summary(&named),
+            vec![("A", Some(&Type::Named("Point".into()))), ("B", None)]
+        );
+
+        let wrapped = parse_enum("(enum E A: (Box Point))");
+        assert_eq!(
+            variant_summary(&wrapped),
+            vec![(
+                "A",
+                Some(&Type::Box(Box::new(Type::Named("Point".into()))))
+            )]
+        );
+
+        let followed_by_unit = parse_enum("(enum E A: i32 B)");
+        assert_eq!(
+            variant_summary(&followed_by_unit),
+            vec![("A", Some(&Type::I32)), ("B", None)]
+        );
+    }
+
+    #[test]
+    fn parse_enum_explicit_payload_requires_type() {
+        for src in ["(enum E A:)", "(enum E A: )"] {
+            assert!(parse(src).is_err(), "missing payload type should fail: {src}");
         }
     }
 }

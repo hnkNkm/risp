@@ -65,6 +65,7 @@ ok: f64 cmp
 - 予約名（組み込み・特殊形式・型キーワード・`__`/`risp_` 接頭辞）は定義名・trait/impl メソッド名に使えない
 - `unit` は値の位置（関数引数、`let` 束縛、ADT フィールド/ペイロード、ラッパーの内側、ジェネリクス型引数、trait impl 対象）で拒否される。戻り値・式の結果としては使用可
 - 引数・フィールド・variant の重複名を拒否。struct/enum の型宣言は先に登録されるため、許可されたラッパー経由で後方宣言の型を参照できる（前方参照）
+- enum ペイロードは省略形（プリミティブ型キーワード / `(` で始まるラッパー型）と明示形 `Variant: Type` に対応。bare Named 型は直接置けず Box/Rc/Weak で包む必要があり、`A: Point` は `ADT field/payload type` エラーになる。省略形で bare 識別子は次 variant 扱いのため `(enum E A Point)` は 2 つの unit variant
 - `main` は `[] -> i32` 必須。違反時は実際のシグネチャを含む診断を出す
 - ジェネリクスの単相化は型引数のネスト深さ 16 とインスタンス数 128 を上限とし、キャッシュキーとマングリングは決定的
 - 実行時チェック: 配列 `aget` / `aset!` は境界検査で違反時に abort、整数の `/` / `mod` はゼロ除算と `INT_MIN / -1` オーバーフローで abort、float→int キャストは飽和（NaN は 0、範囲外は clamp、それ以外は切り捨て）
@@ -114,10 +115,23 @@ ok: f64 cmp
 (let [b: (Box i32) (box 42)]
   (unbox b))
 
+;; enum のペイロード構文
+;; - 省略形: バリアント直後のプリミティブ型キーワードまたは `(` で始まる型
+;;   （例: `Some i32` / `Cons (Box List)`）
+;; - 明示形: `Variant: Type`（`:` の後ろの型は必須。例: `Just: (Box Point)`）
+;;   Named 型は直接置けず Box/Rc/Weak で包む（`A: Point` は BadAdtField エラー）
+;; - 省略形では bare 識別子は次の unit variant になる:
+;;   `(enum E A Point)` は A と Point の 2 つの unit variant
 ;; 再帰 enum（ペイロードの Named は前方参照可）
 (enum List
   Nil
   Cons (Box List))
+
+;; 明示ペイロード構文（Named は Box/Rc/Weak 経由。前方参照可）
+(enum MaybePoint
+  Nothing
+  Just: (Box Point))
+(struct Point [x: i32, y: i32])
 
 ;; Vec i32（一意所有。MVP は i32 のみ）
 (let [v: (Vec i32) (vec i32)]
@@ -213,7 +227,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | 代入 | `(set! name value)`（ローカル / 仮引数。型は Unit） |
 | ループ | `(while cond body)` / `(loop body)` / `(break)`（値は Unit） |
 | 配列 | `(array T ...)` / `aget` / `aset!` / `alen`（関数の引数・戻り値には未対応） |
-| ADT | `(struct Name [f: T ...])` / `(enum Name V ...)` / `(field e f)` / `(match e ...)`（`str` / `Box` / `Rc` / `Weak` / `Vec` 可。再帰は `Box`/`Rc` 経由） |
+| ADT | `(struct Name [f: T ...])` / `(enum Name V ...)`（省略形 `V T` と明示形 `V: T`。`(enum E A Point)` は unit variant 2 つ）/ `(field e f)` / `(match e ...)`（`str` / `Box` / `Rc` / `Weak` / `Vec` 可。Named は直接置けず `Box`/`Rc`/`Weak` 経由） |
 | Box | `(box e)` / `(unbox e)`（一意ヒープ。`(Box T)`） |
 | Vec | `(vec i32)` / `vpush!` / `vget` / `vlen`（MVP: 要素 `i32` のみ。ムーブ型） |
 | Rc / Weak | `(rc e)` / `rc-clone` / `downgrade` / `upgrade` / `rc-is-null` |

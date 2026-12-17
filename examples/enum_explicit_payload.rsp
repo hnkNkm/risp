@@ -1,0 +1,20 @@
+; Explicit enum payload syntax `Variant: Type` with forward-declared struct.
+;;! stdout: ok: explicit-payload
+;;! exit: 0
+
+(enum MaybePoint
+  Nothing
+  Just: (Box Point))
+
+(struct Point [x: i32, y: i32])
+
+(defn get-x [m: MaybePoint] -> i32
+  (match m
+    (Nothing 0)
+    (Just b (field (unbox b) x))))
+
+(defn main [] -> i32
+  (let [m: MaybePoint (Just (box (Point 7 9)))]
+    (if (= (get-x m) 7)
+      (do (println "ok: explicit-payload") 0)
+      (do (println "FAIL: explicit-payload") 1))))

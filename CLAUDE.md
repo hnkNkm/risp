@@ -59,6 +59,7 @@ lint / format: `cargo clippy` / `cargo fmt`。
 - codegen 側の機構: `needs_drop` / `emit_drop` / `emit_retain` / `store_owned` / `load_owned`（Move=take で alloca を zero、Place=観測のみ）。再帰 enum は `emit_drop_fn_bodies` が名前付き drop 関数を生成してコンパイル時再帰を回避
 - `(Ref T)`（表示は `&T`、パーサ構文は `(Ref T)` のみ）は関数から返せず、ADT フィールド/グローバルにも置けない（延命禁止の制限付き保証）
 - 型・名前検証: 予約名（builtin / special form / 型キーワード / `__`・`risp_` 接頭辞）は定義・trait/impl メソッド名で拒否。`unit` は値位置（引数・`let` 束縛・ADT フィールド/ペイロード・ラッパー内側・ジェネリクス型引数・trait impl 対象）で拒否し、戻り値/式結果は可。引数・フィールド・variant の重複を拒否し、struct/enum の前方参照は宣言先行登録の 2 パスで解決。`main` は `[] -> i32` 必須で実際のシグネチャを診断に含める
+- enum ペイロード構文: 省略形（バリアント直後のプリミティブ型キーワードまたは `(` で始まる型。例: `Some i32` / `Cons (Box List)`）と明示形 `Variant: Type`（`:` の後ろの型は必須）に対応。省略形では bare 識別子が次の unit variant になるため `(enum E A Point)` は A と Point の 2 つの unit variant。Named 型は直接置けず Box/Rc/Weak で包む必要があり、`A: Point` は型検査で `BadAdtField`、`A: (Box Point)` は前方参照も含めて可
 - ジェネリクス単相化は型引数のネスト深さ 16・インスタンス数 128 が上限。キャッシュキー `(name, type_args)` と `mangle_mono` は決定的
 - `str` は `=`/`!=` の内容比較のみ（`risp_str_eq`）、順序比較は拒否、`\0` エスケープは字句エラー（実行時 NUL 終端のため）。配列アクセスは境界検査、整数の `/`・`mod` はゼロ除算と `INT_MIN / -1` を実行時 abort、float→int キャストは飽和（NaN→0、範囲外 clamp）
 
