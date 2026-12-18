@@ -38,7 +38,8 @@ pub enum Type {
     Ref(Box<Type>),
     /// Unique heap box. Written `(Box T)`.
     Box(Box<Type>),
-    /// Dynamic vector. Written `(Vec T)`. Elements are copy scalars or refcounted `str`.
+    /// Dynamic vector. Written `(Vec T)`. Elements are copy scalars, refcounted
+    /// `str`, or `Rc`/`Weak` wrapping a payload-safe inner type.
     Vec { elem: Box<Type> },
     /// Shared ownership. Written `(Rc T)`.
     Rc(Box<Type>),
@@ -75,12 +76,32 @@ impl Type {
         )
     }
 
-    /// Vec elements support copy scalars and refcounted `str`.
+    /// Vec elements support copy scalars, refcounted `str`, and `Rc`/`Weak`
+    /// wrapping a payload-safe inner type.
     /// Move/refcounted-nested elements (`Box`/`Named`/`Vec`/`Ref`/`Array`) and
-    /// `unit` are rejected until a `vpop!`/`vget-ref` API lands (`Rc`/`Weak`
-    /// can follow later).
+    /// `unit` are rejected directly until a `vpop!`/`vget-ref` API lands.
     pub fn is_vec_elem_allowed(&self) -> bool {
-        self.is_array_elem_allowed() || matches!(self, Type::Str)
+        if self.is_array_elem_allowed() || matches!(self, Type::Str) {
+            return true;
+        }
+        match self {
+            Type::Rc(inner) | Type::Weak(inner) => inner.is_rc_payload_allowed(),
+            _ => false,
+        }
+    }
+
+    /// Inner payload types allowed behind `Rc`/`Weak` (including Vec elements):
+    /// scalars, `str`, `Named`, and `Box`/`Rc`/`Vec` recursively. `unit`,
+    /// `Array`, `Ref`, and nested `Weak` are rejected.
+    fn is_rc_payload_allowed(&self) -> bool {
+        if self.is_array_elem_allowed() || matches!(self, Type::Str | Type::Named(_)) {
+            return true;
+        }
+        match self {
+            Type::Box(inner) | Type::Rc(inner) => inner.is_rc_payload_allowed(),
+            Type::Vec { elem } => elem.is_vec_elem_allowed(),
+            _ => false,
+        }
     }
 
     /// Fields / enum payloads in ADTs.

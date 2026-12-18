@@ -1,0 +1,7 @@
+; Vec element Rc cannot wrap unit.
+;;! error_at: 6:9
+;;! error_contains: operator "Vec" cannot be applied to (Rc unit)
+
+(defn main [] -> i32
+  (let [v: (Vec (Rc unit)) (vec (Rc unit))]
+    0))
