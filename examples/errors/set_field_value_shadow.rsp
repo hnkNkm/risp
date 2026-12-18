@@ -1,0 +1,9 @@
+; The value expression cannot shadow the target root being updated.
+;;! error_at: 9:27
+;;! error_contains: cannot shadow local "p" while it is borrowed
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (set-field! p x (let [p: i32 5] p))))

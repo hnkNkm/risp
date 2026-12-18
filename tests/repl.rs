@@ -288,6 +288,34 @@ fn repl_piped_runtime_ops() {
 }
 
 #[test]
+fn repl_rc_deref_uses_jit_runtime_mapping() {
+    let out = run_repl(
+        &[],
+        None,
+        "(println (rc-deref (rc 7)))\n\
+         (println (rc-deref (rc \"hi\")))\n\
+         (rc-deref (rc 9))\n\
+         (struct Point [x: i32])\n\
+         (let [r: (Rc Point) (rc (Point 12))] (field (rc-deref r) x))\n\
+         :quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for expected in ["7", "hi", "9", "12"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim_end().ends_with(expected)),
+            "missing {expected:?} in stdout:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn repl_to_str_uses_jit_runtime_mapping() {
     let out = run_repl(
         &[],

@@ -1,0 +1,9 @@
+; A field access through a temporary borrow is not a mutable place.
+;;! error_at: 9:17
+;;! error_contains: set-field! requires a local struct place
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)]
+    (set-field! (field (borrow p) x) y 5)))

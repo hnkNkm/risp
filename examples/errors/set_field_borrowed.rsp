@@ -1,0 +1,12 @@
+; A struct local cannot be updated while borrowed.
+;;! error_at: 11:19
+;;! error_contains: cannot mutate "p" while it is borrowed
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1)
+        r: (Ref Point) (borrow p)]
+    (do
+      (set-field! p x 5)
+      (field r x))))

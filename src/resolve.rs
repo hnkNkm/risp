@@ -1097,6 +1097,14 @@ fn rewrite_expr<R: FnMut(&str) -> Option<String>>(
             let _ = name;
             rewrite_expr(value, rename, locals, type_params);
         }
+        ExprKind::SetField {
+            base,
+            field: _,
+            value,
+        } => {
+            rewrite_expr(base, rename, locals, type_params);
+            rewrite_expr(value, rename, locals, type_params);
+        }
         ExprKind::Call { callee, args } => {
             if !locals.contains(callee.as_str()) {
                 rewrite_name(callee, rename);
@@ -1264,6 +1272,10 @@ fn shift_expr_spans(expr: &mut Expr, offset: usize) {
         }
         ExprKind::Cast { expr: inner, .. } => shift_expr_spans(inner, offset),
         ExprKind::Set { value, .. } => shift_expr_spans(value, offset),
+        ExprKind::SetField { base, value, .. } => {
+            shift_expr_spans(base, offset);
+            shift_expr_spans(value, offset);
+        }
         ExprKind::While { cond, body } => {
             shift_expr_spans(cond, offset);
             shift_expr_spans(body, offset);
@@ -1565,6 +1577,36 @@ mod tests {
     }
 
     #[test]
+    fn prefix_set_field_rewrites_value_and_keeps_field_literal() {
+        let src = r#"
+        (def g: i32 1)
+        (defn helper [p: Point] -> i32 (field p x))
+        (defn bump [p: Point] -> i32
+          (do (set-field! p x (+ (helper p) g)) (field p y)))
+        "#;
+        let prog = parser::parse(src).unwrap();
+        let items = prefix_items("m", prog.items);
+        let TopLevel::Function(f) = &items[2] else {
+            panic!("expected function, got {:?}", items[2]);
+        };
+        assert_eq!(f.name, "m/bump");
+        let ExprKind::Do(exprs) = &f.body.kind else {
+            panic!("expected do, got {:?}", f.body.kind);
+        };
+        let ExprKind::SetField { base, field, value } = &exprs[0].kind else {
+            panic!("expected set-field!, got {:?}", exprs[0].kind);
+        };
+        assert!(matches!(&base.kind, ExprKind::Var(name) if name == "p"));
+        assert_eq!(field, "x");
+        let ExprKind::Call { callee, args } = &value.kind else {
+            panic!("expected + call, got {:?}", value.kind);
+        };
+        assert_eq!(callee, "+");
+        assert!(matches!(&args[0].kind, ExprKind::Call { callee, .. } if callee == "m/helper"));
+        assert!(matches!(&args[1].kind, ExprKind::Var(name) if name == "m/g"));
+    }
+
+    #[test]
     fn parse_risp_path_handles_multiple_and_ignores_empty_entries() {
         let joined = std::env::join_paths([
             Path::new("first"),
@@ -1836,6 +1878,10 @@ mod tests {
                 collect_names(expr, callees, vars);
             }
             ExprKind::Set { value, .. } => collect_names(value, callees, vars),
+            ExprKind::SetField { base, value, .. } => {
+                collect_names(base, callees, vars);
+                collect_names(value, callees, vars);
+            }
             ExprKind::While { cond, body } => {
                 collect_names(cond, callees, vars);
                 collect_names(body, callees, vars);

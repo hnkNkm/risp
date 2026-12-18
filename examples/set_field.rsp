@@ -1,0 +1,117 @@
+; set-field! replaces struct fields with owned-value semantics (drop old for
+; refcounted/move fields) and works on parameters and in loops.
+;;! stdout: scalar=ok
+;;! stdout: new
+;;! stdout: rc-dropped=yes
+;;! stdout: rc-new=20
+;;! stdout: vec-first=7
+;;! stdout: vec-len=0
+;;! stdout: box=9
+;;! stdout: old-read=6
+;;! stdout: rc-deref=11
+;;! stdout: param=8
+;;! stdout: loop=10
+;;! exit: 0
+
+(struct Scalar [a: i32, b: i64, c: f32, d: f64, e: bool])
+(struct Holder [s: str, r: (Rc i32)])
+(struct BoxVec [b: (Box i32), v: (Vec i32)])
+(struct Point [x: i32, y: i32])
+
+(defn scalar-test [] -> i32
+  (let [s: Scalar (Scalar 1 2i64 3.0f32 4.0 false)]
+    (do
+      (set-field! s a 10)
+      (set-field! s b 20i64)
+      (set-field! s c 5.0f32)
+      (set-field! s d 6.0)
+      (set-field! s e true)
+      (if (and (= (field s a) 10)
+               (and (= (field s b) 20i64)
+                    (and (= (field s c) 5.0f32)
+                         (and (= (field s d) 6.0)
+                              (field s e)))))
+        (do (println "scalar=ok") 0)
+        (do (println "FAIL: scalar") 1)))))
+
+(defn str-rc-test [] -> i32
+  (let [h: Holder (Holder "old" (rc 10))
+        w: (Weak i32) (downgrade (field h r))]
+    (do
+      (set-field! h s "new")
+      (set-field! h r (rc 20))
+      (println (field h s))
+      (print "rc-dropped=")
+      (println (if (rc-is-null (upgrade w)) "yes" "no"))
+      (print "rc-new=")
+      (println (rc-deref (field h r)))
+      0)))
+
+(defn box-vec-test [] -> i32
+  (let [bv: BoxVec (BoxVec (box 1) (vec i32))
+        v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 7)
+      (set-field! bv b (box 9))
+      (set-field! bv v v)
+      (let [first: i32 (vget (field bv v) 0)]
+        (do
+          (set-field! bv v (vec i32))
+          (print "vec-first=")
+          (println first)
+          (print "vec-len=")
+          (println (vlen (field bv v)))
+          (print "box=")
+          (println (unbox (field bv b)))
+          0)))))
+
+(defn old-read-test [] -> i32
+  (let [p: Point (Point 5 0)]
+    (do
+      (set-field! p x (+ (field p x) 1))
+      (print "old-read=")
+      (println (field p x))
+      0)))
+
+(defn rc-deref-field-test [] -> i32
+  (let [r: (Rc i32) (rc 11)
+        p: Point (Point 0 0)]
+    (do
+      (set-field! p x (rc-deref r))
+      (print "rc-deref=")
+      (println (field p x))
+      0)))
+
+(defn inc-param [p: Point] -> i32
+  (do
+    (set-field! p x (+ (field p x) 3))
+    (field p x)))
+
+(defn param-test [] -> i32
+  (let [p: Point (Point 5 0)]
+    (do
+      (print "param=")
+      (println (inc-param p))
+      0)))
+
+(defn loop-test [] -> i32
+  (let [p: Point (Point 0 0), i: i32 0]
+    (do
+      (while (< i 10)
+        (do
+          (set-field! p x (+ (field p x) 1))
+          (set! i (+ i 1))))
+      (print "loop=")
+      (println (field p x))
+      0)))
+
+(defn main [] -> i32
+  (do
+    (scalar-test)
+    (str-rc-test)
+    (box-vec-test)
+    (old-read-test)
+    (rc-deref-field-test)
+    (param-test)
+    (loop-test)
+    0))

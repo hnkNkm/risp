@@ -156,6 +156,14 @@ pub enum TypeError {
     VecGetMoveElem(Type, Span),
     #[error("vget-ref requires a local Vec variable, not a temporary expression")]
     VecGetRefTemporary(Span),
+    #[error("rc-deref of a named payload requires a local Rc variable, not a temporary expression")]
+    RcDerefTemporary(Span),
+    #[error("rc-deref cannot move payload type {0} out of shared Rc")]
+    RcDerefMovePayload(Type, Span),
+    #[error("set-field! requires a local struct place, not a temporary expression")]
+    SetFieldTemporary(Span),
+    #[error("set-field! cannot target {0}: expected a mutable struct place")]
+    SetFieldTarget(Type, Span),
     #[error("missing main function")]
     NoMain,
 }
@@ -218,7 +226,11 @@ impl TypeError {
             | TypeError::BorrowShadowed(_, s)
             | TypeError::InvalidMainSignature { span: s, .. }
             | TypeError::VecGetMoveElem(_, s)
-            | TypeError::VecGetRefTemporary(s) => Some(*s),
+            | TypeError::VecGetRefTemporary(s)
+            | TypeError::RcDerefTemporary(s)
+            | TypeError::RcDerefMovePayload(_, s)
+            | TypeError::SetFieldTemporary(s)
+            | TypeError::SetFieldTarget(_, s) => Some(*s),
             TypeError::NoMain => None,
         }
     }
@@ -1422,6 +1434,46 @@ impl TypeCk {
                 }
                 Type::Unit
             }
+            ExprKind::SetField { base, field, value } => {
+                let base_span = base.span;
+                let Some(root) = root_local_name(base).map(str::to_string) else {
+                    return Err(TypeError::SetFieldTemporary(base_span));
+                };
+                if let Some(local) = env.get(&root)
+                    && matches!(local.ty, Type::Ref(_) | Type::Rc(_))
+                {
+                    return Err(TypeError::SetFieldTarget(local.ty.clone(), base_span));
+                }
+                let bt = self.check_expr(base, env, borrows, UseMode::Ref)?;
+                if !env.contains_key(&root) {
+                    return Err(TypeError::SetFieldTarget(bt, base_span));
+                }
+                let Type::Named(struct_name) = bt.clone() else {
+                    return Err(TypeError::SetFieldTarget(bt, base_span));
+                };
+                let Some(field_ty) = self
+                    .structs
+                    .get(&struct_name)
+                    .and_then(|sdef| sdef.fields.iter().find(|f| f.name == *field))
+                    .map(|f| f.ty.clone())
+                else {
+                    if !self.structs.contains_key(&struct_name) {
+                        return Err(TypeError::SetFieldTarget(bt, base_span));
+                    }
+                    return Err(TypeError::UnknownField(field.clone(), bt, span));
+                };
+                reject_mutate_while_borrowed(base, borrows, base_span)?;
+                // Codegen resolves the field pointer before evaluating the
+                // value; hold a shared borrow on the root so the value cannot
+                // assign, move, shadow, or mutate the target being written.
+                let guard = borrows.fresh_token(root);
+                let val_span = value.span;
+                let vt_res = self.check_expr(value, env, borrows, UseMode::Move);
+                borrows.release(guard);
+                let vt = vt_res?;
+                expect(&field_ty, &vt, val_span)?;
+                Type::Unit
+            }
             ExprKind::While { cond, body } => {
                 let snapshot = snapshot_moved(env);
                 let cond_span = cond.span;
@@ -2243,6 +2295,50 @@ impl TypeCk {
                 }
                 Ok(Type::Bool)
             }
+            Operands::RcDeref => {
+                let a_span = args[0].span;
+                // Places are observed (not moved); temporaries are owned and
+                // dropped by codegen after the payload is copied/retained.
+                let arg_mode = if is_place_expr(&args[0]) {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let at = self.check_expr(&mut args[0], env, borrows, arg_mode)?;
+                let Type::Rc(inner) = at else {
+                    return Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: at,
+                        span: a_span,
+                    });
+                };
+                let inner_ty = *inner;
+                match inner_ty {
+                    Type::I32
+                    | Type::I64
+                    | Type::F32
+                    | Type::F64
+                    | Type::Bool
+                    | Type::Str
+                    | Type::Rc(_) => Ok(inner_ty),
+                    Type::Named(_) => {
+                        let ExprKind::Var(name) = &args[0].kind else {
+                            return Err(TypeError::RcDerefTemporary(a_span));
+                        };
+                        let token = borrows.fresh_token(name.clone());
+                        result_tokens.push(token);
+                        Ok(Type::Ref(Box::new(inner_ty)))
+                    }
+                    Type::Box(_) | Type::Vec { .. } => {
+                        Err(TypeError::RcDerefMovePayload(inner_ty, a_span))
+                    }
+                    _ => Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: Type::Rc(Box::new(inner_ty)),
+                        span: a_span,
+                    }),
+                }
+            }
             Operands::Borrow => {
                 let s = args[0].span;
                 let ExprKind::Var(name) = &args[0].kind else {
@@ -2478,6 +2574,10 @@ fn subst_expr(e: &mut Expr, subst: &HashMap<String, Type>) {
             subst_expr(expr, subst);
         }
         ExprKind::Set { value, .. } => subst_expr(value, subst),
+        ExprKind::SetField { base, value, .. } => {
+            subst_expr(base, subst);
+            subst_expr(value, subst);
+        }
         ExprKind::While { cond, body } => {
             subst_expr(cond, subst);
             subst_expr(body, subst);
@@ -5544,6 +5644,446 @@ mod tests {
         ];
         for src in ok_cases {
             assert!(check_src(src).is_ok(), "src should typecheck: {src}");
+        }
+    }
+
+    #[test]
+    fn rc_deref_copies_borrows_and_releases_tokens() {
+        let ok = r#"
+(struct Point [x: i32])
+(struct Holder [r: (Rc i32), p: (Rc Point)])
+
+(defn main [] -> i32
+  (let [a: (Rc i32) (rc 1)
+        b: (Rc str) (rc "hi")
+        c: (Rc (Rc i32)) (rc (rc 2))
+        n: (Rc i64) (rc 3i64)
+        f: (Rc f32) (rc 1.0f32)
+        d: (Rc f64) (rc 2.0)
+        t: (Rc bool) (rc true)
+        w: (Weak i32) (downgrade a)
+        h: Holder (Holder (rc 9) (rc (Point 4)))
+        rp: (Rc Point) (rc (Point 5))]
+    (do
+      (let [s: str (rc-deref b)
+            g: (Rc i32) (rc-deref c)]
+        (if (= (rc-deref n) 3i64) (rc-deref a) 0))
+      (rc-deref f)
+      (rc-deref d)
+      (rc-deref t)
+      (rc-deref (rc 4))
+      (rc-deref (rc "tmp"))
+      (rc-deref (upgrade w))
+      (rc-deref (field h r))
+      (field (rc-deref rp) x)
+      (let [pr: (Ref Point) (rc-deref rp)]
+        (field pr x))
+      (set! rp (rc (Point 6)))
+      (field (rc-deref rp) x))))
+"#;
+        let res = check_src(ok);
+        assert!(res.is_ok(), "rc-deref valid uses should typecheck: {res:?}");
+    }
+
+    #[test]
+    fn rc_deref_rejects_invalid_operands_and_live_borrows() {
+        let non_rc = r#"
+(defn main [] -> i32
+  (rc-deref 1))
+"#;
+        match check_src(non_rc).expect_err("non-Rc operand should fail") {
+            TypeError::BadOperand { op, ty, .. } => {
+                assert_eq!(op, "rc-deref");
+                assert_eq!(ty, Type::I32);
+            }
+            other => panic!("expected BadOperand, got {other:?}"),
+        }
+
+        let named_temp = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (rc-deref (rc (Point 1))))
+"#;
+        assert!(
+            matches!(
+                check_src(named_temp).expect_err("named temporary should fail"),
+                TypeError::RcDerefTemporary(_)
+            ),
+            "expected RcDerefTemporary"
+        );
+
+        let named_field = r#"
+(struct Point [x: i32])
+(struct Holder [p: (Rc Point)])
+(defn main [] -> i32
+  (let [h: Holder (Holder (rc (Point 1)))]
+    (field (rc-deref (field h p)) x)))
+"#;
+        assert!(
+            matches!(
+                check_src(named_field).expect_err("named field place should fail"),
+                TypeError::RcDerefTemporary(_)
+            ),
+            "expected RcDerefTemporary for non-Var named payload"
+        );
+
+        let box_payload = r#"
+(defn main [] -> i32
+  (let [r: (Rc (Box i32)) (rc (box 1))]
+    (do (unbox (rc-deref r)) 0)))
+"#;
+        match check_src(box_payload).expect_err("Box payload should fail") {
+            TypeError::RcDerefMovePayload(ty, _) => {
+                assert_eq!(ty, Type::Box(Box::new(Type::I32)))
+            }
+            other => panic!("expected RcDerefMovePayload, got {other:?}"),
+        }
+
+        let vec_payload = r#"
+(defn main [] -> i32
+  (let [r: (Rc (Vec i32)) (rc (vec i32))]
+    (vlen (rc-deref r))))
+"#;
+        match check_src(vec_payload).expect_err("Vec payload should fail") {
+            TypeError::RcDerefMovePayload(ty, _) => assert_eq!(
+                ty,
+                Type::Vec {
+                    elem: Box::new(Type::I32)
+                }
+            ),
+            other => panic!("expected RcDerefMovePayload, got {other:?}"),
+        }
+
+        let move_field = r#"
+(struct Holder [b: (Box i32)])
+(defn main [] -> i32
+  (let [r: (Rc Holder) (rc (Holder (box 1)))]
+    (unbox (field (rc-deref r) b))))
+"#;
+        assert!(
+            matches!(
+                check_src(move_field).expect_err("move field out of Ref should fail"),
+                TypeError::MoveOutOfRef(_)
+            ),
+            "expected MoveOutOfRef"
+        );
+
+        let assign_while_borrowed = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [r: (Rc Point) (rc (Point 1))
+        q: (Ref Point) (rc-deref r)]
+    (do
+      (set! r (rc (Point 2)))
+      (field q x))))
+"#;
+        match check_src(assign_while_borrowed).expect_err("assign while borrowed") {
+            TypeError::AssignWhileBorrowed(name, _) => assert_eq!(name, "r"),
+            other => panic!("expected AssignWhileBorrowed, got {other:?}"),
+        }
+
+        let shadow_while_borrowed = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [r: (Rc Point) (rc (Point 1))]
+    (let [q: (Ref Point) (rc-deref r)]
+      (let [r: (Rc Point) (rc (Point 2))]
+        (field q x)))))
+"#;
+        match check_src(shadow_while_borrowed).expect_err("shadow while borrowed") {
+            TypeError::BorrowShadowed(name, _) => assert_eq!(name, "r"),
+            other => panic!("expected BorrowShadowed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_field_allows_mutation_and_guards_value() {
+        let ok = r#"
+(struct Point [x: i32, y: i32])
+(struct Holder [s: str, r: (Rc i32), b: (Box i32), v: (Vec i32)])
+(struct Other [n: i32])
+
+(defn bump [p: Point] -> i32
+  (do
+    (set-field! p x (+ (field p x) 1))
+    (field p x)))
+
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)
+        r: (Rc Point) (rc (Point 3 4))
+        h: Holder (Holder "a" (rc 5) (box 6) (vec i32))
+        v: (Vec i32) (vec i32)
+        o: Other (Other 0)
+        q: Other (Other 0)]
+    (do
+      (set-field! p x (field p y))
+      (set-field! p y (rc-deref (rc 7)))
+      (set-field! p x (field (rc-deref r) x))
+      (set-field! h s (str-concat (field h s) "!"))
+      (set-field! h r (rc 8))
+      (set-field! h b (box 9))
+      (set-field! h v v)
+      (set-field! o n (do (set-field! q n 1) 2))
+      (let [i: i32 0]
+        (while (< i 3)
+          (do
+            (set-field! p x (+ (field p x) 1))
+            (set! i (+ i 1)))))
+      (bump p))))
+"#;
+        assert!(
+            check_src(ok).is_ok(),
+            "valid set-field! mutations should typecheck"
+        );
+    }
+
+    #[test]
+    fn set_field_rejects_invalid_targets_and_value_side_effects() {
+        fn expect_err(src: &str, label: &str) -> TypeError {
+            check_src(src).expect_err(label)
+        }
+
+        let temp = r#"
+(struct Point [x: i32])
+(defn make [] -> Point (Point 2))
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do
+      (set-field! (Point 2) x 3)
+      (set-field! (make) x 3)
+      (field p x))))
+"#;
+        assert!(matches!(
+            expect_err(temp, "temporary base should fail"),
+            TypeError::SetFieldTemporary(_)
+        ));
+
+        let ref_local = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)
+        r: (Ref Point) (borrow p)]
+    (do
+      (set-field! r x 5)
+      (field p x))))
+"#;
+        match expect_err(ref_local, "Ref local target should fail") {
+            TypeError::SetFieldTarget(ty, _) => {
+                assert_eq!(ty, Type::Ref(Box::new(Type::Named("Point".into()))))
+            }
+            other => panic!("expected SetFieldTarget, got {other:?}"),
+        }
+
+        let ref_chain = r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)
+        r: (Ref Point) (borrow p)]
+    (do
+      (set-field! (field r x) y 5)
+      (field p x))))
+"#;
+        match expect_err(ref_chain, "Ref field-chain target should fail") {
+            TypeError::SetFieldTarget(ty, _) => {
+                assert_eq!(ty, Type::Ref(Box::new(Type::Named("Point".into()))))
+            }
+            other => panic!("expected SetFieldTarget, got {other:?}"),
+        }
+
+        let borrow_temp = r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)]
+    (do
+      (set-field! (field (borrow p) x) y 5)
+      (field p x))))
+"#;
+        assert!(matches!(
+            expect_err(borrow_temp, "borrow field base should fail"),
+            TypeError::SetFieldTemporary(_)
+        ));
+
+        let rc_target = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [r: (Rc Point) (rc (Point 1))]
+    (do (set-field! r x 5) 0)))
+"#;
+        match expect_err(rc_target, "Rc target should fail") {
+            TypeError::SetFieldTarget(ty, _) => {
+                assert_eq!(ty, Type::Rc(Box::new(Type::Named("Point".into()))))
+            }
+            other => panic!("expected SetFieldTarget, got {other:?}"),
+        }
+
+        let scalar_target = r#"
+(defn main [] -> i32
+  (let [n: i32 1]
+    (do (set-field! n x 5) 0)))
+"#;
+        match expect_err(scalar_target, "scalar target should fail") {
+            TypeError::SetFieldTarget(ty, _) => assert_eq!(ty, Type::I32),
+            other => panic!("expected SetFieldTarget, got {other:?}"),
+        }
+
+        let enum_target = r#"
+(enum E A)
+(defn main [] -> i32
+  (let [e: E (A)]
+    (do (set-field! e x 5) 0)))
+"#;
+        match expect_err(enum_target, "enum target should fail") {
+            TypeError::SetFieldTarget(ty, _) => {
+                assert_eq!(ty, Type::Named("E".into()))
+            }
+            other => panic!("expected SetFieldTarget, got {other:?}"),
+        }
+
+        let moved_root = r#"
+(struct Point [x: i32])
+(defn take [p: Point] -> i32 (field p x))
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do
+      (take p)
+      (set-field! p x 2)
+      0)))
+"#;
+        match expect_err(moved_root, "moved root should fail") {
+            TypeError::UseAfterMove(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected UseAfterMove, got {other:?}"),
+        }
+
+        let unknown_field = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do (set-field! p z 5) 0)))
+"#;
+        match expect_err(unknown_field, "unknown field should fail") {
+            TypeError::UnknownField(field, ty, span) => {
+                assert_eq!(field, "z");
+                assert_eq!(ty, Type::Named("Point".into()));
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected UnknownField, got {other:?}"),
+        }
+
+        let mismatch = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do (set-field! p x true) 0)))
+"#;
+        match expect_err(mismatch, "field type mismatch should fail") {
+            TypeError::Mismatch {
+                expected, found, ..
+            } => {
+                assert_eq!(expected, Type::I32);
+                assert_eq!(found, Type::Bool);
+            }
+            other => panic!("expected Mismatch, got {other:?}"),
+        }
+
+        let borrowed_root = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)
+        r: (Ref Point) (borrow p)]
+    (do
+      (set-field! p x 5)
+      (field r x))))
+"#;
+        match expect_err(borrowed_root, "borrowed root should fail") {
+            TypeError::MutateWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected MutateWhileBorrowed, got {other:?}"),
+        }
+
+        let value_set = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do (set-field! p x (do (set! p (Point 2)) 3)) 0)))
+"#;
+        match expect_err(value_set, "value set! root should fail") {
+            TypeError::AssignWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected AssignWhileBorrowed, got {other:?}"),
+        }
+
+        let value_move = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do (set-field! p x (let [q: Point p] 1)) 0)))
+"#;
+        match expect_err(value_move, "value move root should fail") {
+            TypeError::MoveWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected MoveWhileBorrowed, got {other:?}"),
+        }
+
+        let value_move_field = r#"
+(struct Holder [x: i32, b: (Box i32)])
+(defn main [] -> i32
+  (let [h: Holder (Holder 1 (box 2))]
+    (do (set-field! h x (do (unbox (field h b)) 1)) 0)))
+"#;
+        match expect_err(value_move_field, "value move field should fail") {
+            TypeError::MoveWhileBorrowed(name, _) => assert_eq!(name, "h"),
+            other => panic!("expected MoveWhileBorrowed, got {other:?}"),
+        }
+
+        let value_shadow = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do (set-field! p x (let [p: i32 5] p)) 0)))
+"#;
+        match expect_err(value_shadow, "value shadow root should fail") {
+            TypeError::BorrowShadowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected BorrowShadowed, got {other:?}"),
+        }
+
+        let value_nested = r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)]
+    (do (set-field! p x (do (set-field! p y 3) 4)) 0)))
+"#;
+        match expect_err(value_nested, "value nested set-field! should fail") {
+            TypeError::MutateWhileBorrowed(name, _) => assert_eq!(name, "p"),
+            other => panic!("expected MutateWhileBorrowed, got {other:?}"),
+        }
+
+        let value_vec_mutate = r#"
+(struct Holder [x: i32, v: (Vec i32)])
+(defn main [] -> i32
+  (let [h: Holder (Holder 1 (vec i32))]
+    (do
+      (set-field! h x (do (vpush! (field h v) 1) 2))
+      (set-field! h x (do (vpop! (field h v)) 2))
+      0)))
+"#;
+        match expect_err(value_vec_mutate, "value Vec mutation should fail") {
+            TypeError::MutateWhileBorrowed(name, _) => assert_eq!(name, "h"),
+            other => panic!("expected MutateWhileBorrowed, got {other:?}"),
+        }
+
+        let loop_move = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 0)
+        b: (Box i32) (box 1)
+        i: i32 0]
+    (do
+      (while (< i 2)
+        (do
+          (set-field! p x (do (unbox b) 1))
+          (set! i (+ i 1))))
+      0)))
+"#;
+        match expect_err(loop_move, "loop set-field! value move should fail") {
+            TypeError::UseAfterMove(name, _) => assert_eq!(name, "b"),
+            other => panic!("expected UseAfterMove, got {other:?}"),
         }
     }
 

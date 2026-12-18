@@ -290,6 +290,48 @@ fn in_bounds_vector_ops_still_work() {
 }
 
 #[test]
+fn rc_deref_of_dead_upgrade_aborts() {
+    let scalar = r#"
+(defn main [] -> i32
+  (let [a: (Rc i32) (rc 1)]
+    (let [w: (Weak i32) (downgrade a)]
+      (do
+        (set! a (rc 2))
+        (rc-deref (upgrade w))))))
+"#;
+    let (success, _, stdout, stderr) = build_and_run("rc-deref-null-scalar", scalar);
+    assert!(
+        !success,
+        "rc-deref-null-scalar: expected runtime abort, stdout={stdout:?}, stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("risp runtime error") && stderr.contains("rc-deref on null Rc"),
+        "rc-deref-null-scalar: unexpected stderr:\n{stderr}"
+    );
+
+    let named = r#"
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [p: (Rc Point) (rc (Point 1))]
+    (let [w: (Weak Point) (downgrade p)]
+      (do
+        (set! p (rc (Point 2)))
+        (let [dead: (Rc Point) (upgrade w)]
+          (field (rc-deref dead) x))))))
+"#;
+    let (success, _, stdout, stderr) = build_and_run("rc-deref-null-named", named);
+    assert!(
+        !success,
+        "rc-deref-null-named: expected runtime abort, stdout={stdout:?}, stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("risp runtime error") && stderr.contains("rc-deref on null Rc"),
+        "rc-deref-null-named: unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
 fn in_bounds_array_access_still_works() {
     let src = r#"
 (defn main [] -> i32

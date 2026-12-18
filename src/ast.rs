@@ -250,6 +250,12 @@ pub enum ExprKind {
         name: String,
         value: Box<Expr>,
     },
+    /// `(set-field! base field value)` — replace a struct field's value
+    SetField {
+        base: Box<Expr>,
+        field: String,
+        value: Box<Expr>,
+    },
     /// `(while cond body)` — loop while cond is true; value is unit
     While {
         cond: Box<Expr>,

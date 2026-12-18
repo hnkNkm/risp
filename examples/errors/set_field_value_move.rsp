@@ -1,0 +1,9 @@
+; The value expression cannot move a field out of the target root.
+;;! error_at: 9:32
+;;! error_contains: cannot move "h" while it is borrowed
+
+(struct Holder [x: i32, b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder 1 (box 2))]
+    (set-field! h x (do (unbox (field h b)) 1))))

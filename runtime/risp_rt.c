@@ -388,3 +388,9 @@ void risp_weak_release(void *payload) {
         free(h);
     }
 }
+
+void risp_rc_null_fail(void) {
+    fprintf(stderr, "risp runtime error: rc-deref on null Rc\n");
+    fflush(NULL);
+    abort();
+}

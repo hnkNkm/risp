@@ -1,0 +1,9 @@
+; A shared Rc local cannot be used as a set-field! target.
+;;! error_at: 9:17
+;;! error_contains: set-field! cannot target (Rc Point)
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [r: (Rc Point) (rc (Point 1))]
+    (set-field! r x 5)))

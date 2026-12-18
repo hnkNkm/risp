@@ -1,0 +1,7 @@
+; rc-deref cannot copy a move-type Vec payload out of a shared Rc.
+;;! error_at: 7:15
+;;! error_contains: rc-deref cannot move payload type (Vec i32) out of shared Rc
+
+(defn main [] -> i32
+  (let [v: (Rc (Vec i32)) (rc (vec i32))]
+    (rc-deref v)))

@@ -1051,6 +1051,31 @@ impl<'a> Parser<'a> {
                     Span::new(start, rp.span.end),
                 ))
             }
+            Some("set-field!") => {
+                self.bump();
+                let base = self.parse_expr()?;
+                let field_tok = self.bump().ok_or(ParseError::UnexpectedEof)?;
+                let field = match &field_tok.tok {
+                    Token::Ident(s) => s.clone(),
+                    other => {
+                        return Err(ParseError::Expected {
+                            expected: "field name",
+                            found: format!("{:?}", other),
+                            at: field_tok.span.start,
+                        });
+                    }
+                };
+                let value = self.parse_expr()?;
+                let rp = self.eat(&Token::RParen)?;
+                Ok(Expr::new(
+                    ExprKind::SetField {
+                        base: Box::new(base),
+                        field,
+                        value: Box::new(value),
+                    },
+                    Span::new(start, rp.span.end),
+                ))
+            }
             Some("while") => {
                 self.bump();
                 let cond = self.parse_expr()?;
@@ -1649,6 +1674,40 @@ mod tests {
                 assert!(at < rejected.len(), "byte offset out of bounds: {at}");
             }
             other => panic!("expected NestingTooDeep, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_set_field_form() {
+        let prog = parse("(defn main [] -> i32 (set-field! p x 5))").unwrap();
+        let TopLevel::Function(f) = &prog.items[0] else {
+            panic!("expected function, got {:?}", prog.items[0]);
+        };
+        let ExprKind::SetField { base, field, value } = &f.body.kind else {
+            panic!("expected set-field!, got {:?}", f.body.kind);
+        };
+        assert!(matches!(&base.kind, ExprKind::Var(name) if name == "p"));
+        assert_eq!(field, "x");
+        assert!(matches!(&value.kind, ExprKind::Lit(Lit::Int(5, _))));
+
+        let nested = parse_expr_src("(set-field! (field o inner) y (+ 1 2))").unwrap();
+        let ExprKind::SetField { base, field, value } = &nested.kind else {
+            panic!("expected set-field!, got {:?}", nested.kind);
+        };
+        assert!(matches!(&base.kind, ExprKind::Field { field, .. } if field == "inner"));
+        assert_eq!(field, "y");
+        assert!(matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "+"));
+    }
+
+    #[test]
+    fn set_field_requires_ident_field_name() {
+        let err = parse_expr_src("(set-field! p 5 1)").expect_err("non-ident field must fail");
+        match err {
+            FrontendError::Parse(ParseError::Expected { expected, at, .. }) => {
+                assert_eq!(expected, "field name");
+                assert_eq!(at, "(set-field! p ".len());
+            }
+            other => panic!("expected Expected, got {other:?}"),
         }
     }
 }

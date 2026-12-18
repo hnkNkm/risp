@@ -1,0 +1,6 @@
+; rc-deref requires an Rc operand.
+;;! error_at: 6:13
+;;! error_contains: operator "rc-deref" cannot be applied to i32
+
+(defn main [] -> i32
+  (rc-deref 1))

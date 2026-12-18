@@ -1,0 +1,112 @@
+; rc-deref reads payloads out of Rc: Copy values are copied, str/Rc payloads
+; are retained, and Rc<Named> is borrowed in place as a Ref.
+;;! stdout: i32=42
+;;! stdout: i32-twice=true
+;;! stdout: i64=5000000000
+;;! stdout: bool=true
+;;! stdout: floats=true
+;;! stdout: str=hello
+;;! stdout: nested=7
+;;! stdout: point-x=3
+;;! stdout: point-ref-y=4
+;;! stdout: point-new-x=5
+;;! stdout: set-field-x=8
+;;! stdout: temp-i32=42
+;;! stdout: temp-str=hi
+;;! stdout: temp-nested=9
+;;! stdout: upgrade=5
+;;! exit: 0
+
+(struct Point [x: i32, y: i32])
+
+(defn scalar-test [] -> i32
+  (let [a: (Rc i32) (rc 42)
+        b: (Rc i64) (rc 5000000000i64)
+        c: (Rc bool) (rc true)
+        d: (Rc f32) (rc 1.5f32)
+        e: (Rc f64) (rc 2.5)]
+    (do
+      (print "i32=")
+      (println (rc-deref a))
+      (print "i32-twice=")
+      (println (and (= (rc-deref a) 42) (= (rc-deref a) 42)))
+      (print "i64=")
+      (println (rc-deref b))
+      (print "bool=")
+      (println (rc-deref c))
+      (print "floats=")
+      (println (and (= (rc-deref d) 1.5f32) (= (rc-deref e) 2.5)))
+      0)))
+
+(defn str-test [] -> i32
+  (let [r: (Rc str) (rc "hello")
+        s: str (rc-deref r)]
+    (do
+      (set! r (rc "other"))
+      (print "str=")
+      (println s)
+      0)))
+
+(defn nested-test [] -> i32
+  (let [inner: (Rc i32) (rc 7)
+        outer: (Rc (Rc i32)) (rc inner)]
+    (let [got: (Rc i32) (rc-deref outer)]
+      (do
+        (set! outer (rc (rc 0)))
+        (set! inner (rc 0))
+        (print "nested=")
+        (println (rc-deref got))
+        0))))
+
+(defn point-test [] -> i32
+  (let [r: (Rc Point) (rc (Point 3 4))]
+    (do
+      (print "point-x=")
+      (println (field (rc-deref r) x))
+      (let [pr: (Ref Point) (rc-deref r)]
+        (do
+          (print "point-ref-y=")
+          (println (field pr y))))
+      (set! r (rc (Point 5 6)))
+      (print "point-new-x=")
+      (println (field (rc-deref r) x))
+      0)))
+
+(defn set-field-from-rc-test [] -> i32
+  (let [rp: (Rc Point) (rc (Point 8 9))
+        dst: Point (Point 0 0)]
+    (do
+      (set-field! dst x (field (rc-deref rp) x))
+      (print "set-field-x=")
+      (println (field dst x))
+      0)))
+
+(defn temp-test [] -> i32
+  (let [nested: (Rc i32) (rc-deref (rc (rc 9)))]
+    (do
+      (print "temp-i32=")
+      (println (rc-deref (rc 42)))
+      (print "temp-str=")
+      (println (rc-deref (rc "hi")))
+      (print "temp-nested=")
+      (println (rc-deref nested))
+      0)))
+
+(defn upgrade-test [] -> i32
+  (let [a: (Rc i32) (rc 5)
+        w: (Weak i32) (downgrade a)]
+    (do
+      (print "upgrade=")
+      (println (rc-deref (upgrade w)))
+      0)))
+
+(defn main [] -> i32
+  (do
+    (scalar-test)
+    (str-test)
+    (nested-test)
+    (point-test)
+    (set-field-from-rc-test)
+    (temp-test)
+    (upgrade-test)
+    0))

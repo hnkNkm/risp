@@ -1,0 +1,8 @@
+; rc-deref of a struct payload requires a local Rc variable.
+;;! error_at: 8:13
+;;! error_contains: rc-deref of a named payload requires a local Rc variable
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (rc-deref (rc (Point 1))))

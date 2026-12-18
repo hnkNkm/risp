@@ -1,0 +1,10 @@
+; A shared Ref local cannot be used as a set-field! target.
+;;! error_at: 10:17
+;;! error_contains: set-field! cannot target &Point
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1)
+        r: (Ref Point) (borrow p)]
+    (set-field! r x 5)))

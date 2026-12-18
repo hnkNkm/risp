@@ -1,0 +1,10 @@
+; set-field! requires a local struct place as its base.
+;;! error_at: 9:17
+;;! error_contains: set-field! requires a local struct place
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (do
+    (set-field! (Point 1 2) x 3)
+    0))

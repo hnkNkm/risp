@@ -1,0 +1,9 @@
+; The value expression cannot reassign the target root being updated.
+;;! error_at: 9:25
+;;! error_contains: cannot assign to "p" while it is borrowed
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (set-field! p x (do (set! p (Point 2)) 3))))
