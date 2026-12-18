@@ -258,13 +258,9 @@ fn user_defined_name_taken(prog: &Program, name: &str) -> bool {
         TopLevel::GenericFunction(g) => g.name == name,
         TopLevel::Const(c) => c.name == name,
         TopLevel::Struct(s) => s.name == name,
-        TopLevel::Enum(e) => {
-            e.name == name || e.variants.iter().any(|v| v.name == name)
-        }
+        TopLevel::Enum(e) => e.name == name || e.variants.iter().any(|v| v.name == name),
         TopLevel::Extern(e) => e.name == name,
-        TopLevel::Trait(t) => {
-            t.name == name || t.methods.iter().any(|m| m.name == name)
-        }
+        TopLevel::Trait(t) => t.name == name || t.methods.iter().any(|m| m.name == name),
         TopLevel::Impl(ib) => ib.methods.iter().any(|m| m.name == name),
         TopLevel::DefMacro(m) => m.name == name,
         TopLevel::Module { .. } | TopLevel::Import { .. } => false,
@@ -303,7 +299,10 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
     map("puts", puts as *const () as usize);
     map("printf", printf as *const () as usize);
 
-    map("risp_str_from_cstr", risp_str_from_cstr as *const () as usize);
+    map(
+        "risp_str_from_cstr",
+        risp_str_from_cstr as *const () as usize,
+    );
     map("risp_str_retain", risp_str_retain as *const () as usize);
     map("risp_str_release", risp_str_release as *const () as usize);
     map("risp_str_concat", risp_str_concat as *const () as usize);
@@ -326,7 +325,10 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
     map("risp_box_free", risp_box_free as *const () as usize);
 
     map("risp_vec_new", risp_vec_new as *const () as usize);
-    map("risp_vec_push_slot", risp_vec_push_slot as *const () as usize);
+    map(
+        "risp_vec_push_slot",
+        risp_vec_push_slot as *const () as usize,
+    );
     map("risp_vec_get_ptr", risp_vec_get_ptr as *const () as usize);
     map("risp_vec_len", risp_vec_len as *const () as usize);
     map("risp_vec_free_raw", risp_vec_free_raw as *const () as usize);

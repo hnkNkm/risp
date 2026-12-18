@@ -72,7 +72,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| render_resolve(&file, &src, &e))?;
             macroexpand::expand(&mut prog).map_err(|e| render_macro(&file, &src, &e))?;
             let mut tyck = typeck::TypeCk::new();
-            tyck.check(&mut prog).map_err(|e| render_typeck(&file, &src, &e))?;
+            tyck.check(&mut prog)
+                .map_err(|e| render_typeck(&file, &src, &e))?;
             let context = Context::create();
             let mod_name = input.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
             let mut cg = Codegen::new(&context, mod_name);
@@ -148,7 +149,8 @@ fn build(input: &Path, output: Option<&Path>) -> Result<PathBuf, String> {
     resolve::resolve(&mut prog, input, &src).map_err(|e| render_resolve(&file, &src, &e))?;
     macroexpand::expand(&mut prog).map_err(|e| render_macro(&file, &src, &e))?;
     let mut tyck = typeck::TypeCk::new();
-    tyck.check(&mut prog).map_err(|e| render_typeck(&file, &src, &e))?;
+    tyck.check(&mut prog)
+        .map_err(|e| render_typeck(&file, &src, &e))?;
 
     let context = Context::create();
     let mod_name = input.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
@@ -172,7 +174,8 @@ fn build(input: &Path, output: Option<&Path>) -> Result<PathBuf, String> {
         )
         .ok_or_else(|| plain("failed to create target machine"))?;
     cg.module.set_triple(&triple);
-    cg.module.set_data_layout(&tm.get_target_data().get_data_layout());
+    cg.module
+        .set_data_layout(&tm.get_target_data().get_data_layout());
 
     let out_path = match output {
         Some(p) => p.to_path_buf(),

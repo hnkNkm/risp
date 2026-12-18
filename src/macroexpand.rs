@@ -68,7 +68,11 @@ impl Hygiene {
 
 /// Expand all macros in `prog` in place. Removes `DefMacro` items.
 pub fn expand(prog: &mut Program) -> Result<(), MacroError> {
-    if !prog.items.iter().any(|it| matches!(it, TopLevel::DefMacro(_))) {
+    if !prog
+        .items
+        .iter()
+        .any(|it| matches!(it, TopLevel::DefMacro(_)))
+    {
         return Ok(());
     }
     let mut top_level_names = HashSet::new();
@@ -514,13 +518,7 @@ fn collect_type_names(ty: &Type, names: &mut HashSet<String>) {
             collect_type_names(inner, names);
         }
         Type::Vec { elem } => collect_type_names(elem, names),
-        Type::I32
-        | Type::I64
-        | Type::F32
-        | Type::F64
-        | Type::Bool
-        | Type::Str
-        | Type::Unit => {}
+        Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit => {}
     }
 }
 
@@ -633,7 +631,11 @@ mod tests {
     0))
 "#;
         let prog = expand_ok(src);
-        assert!(prog.items.iter().all(|it| !matches!(it, TopLevel::DefMacro(_))));
+        assert!(
+            prog.items
+                .iter()
+                .all(|it| !matches!(it, TopLevel::DefMacro(_)))
+        );
         let body = main_body(&prog);
         let ExprKind::Do(exprs) = &body.kind else {
             panic!("expected do");
@@ -743,7 +745,11 @@ mod tests {
 "#,
         );
         let body = main_body(&prog);
-        let ExprKind::Let { bindings, body: inner } = &body.kind else {
+        let ExprKind::Let {
+            bindings,
+            body: inner,
+        } = &body.kind
+        else {
             panic!("expected macro-introduced let");
         };
         let fresh = &bindings[0].name;
@@ -858,7 +864,11 @@ mod tests {
 "#,
         );
         let body = main_body(&prog);
-        let ExprKind::Let { bindings, body: inner } = &body.kind else {
+        let ExprKind::Let {
+            bindings,
+            body: inner,
+        } = &body.kind
+        else {
             panic!("expected macro-introduced let");
         };
         let fresh = &bindings[0].name;

@@ -84,7 +84,10 @@ impl<'a> Parser<'a> {
         let head_name = match &head.tok {
             Token::Ident(s) => s.clone(),
             other => {
-                return Err(ParseError::Unexpected(format!("{:?}", other), head.span.start));
+                return Err(ParseError::Unexpected(
+                    format!("{:?}", other),
+                    head.span.start,
+                ));
             }
         };
         match head_name.as_str() {
@@ -547,7 +550,12 @@ impl<'a> Parser<'a> {
         let name_tok = self.bump().ok_or(ParseError::UnexpectedEof)?;
         let name = match &name_tok.tok {
             Token::Ident(s) => s.clone(),
-            other => return Err(ParseError::Unexpected(format!("{:?}", other), name_tok.span.start)),
+            other => {
+                return Err(ParseError::Unexpected(
+                    format!("{:?}", other),
+                    name_tok.span.start,
+                ));
+            }
         };
 
         self.eat(&Token::LBracket)?;
@@ -660,7 +668,12 @@ impl<'a> Parser<'a> {
         let name_tok = self.bump().ok_or(ParseError::UnexpectedEof)?;
         let name = match &name_tok.tok {
             Token::Ident(s) => s.clone(),
-            other => return Err(ParseError::Unexpected(format!("{:?}", other), name_tok.span.start)),
+            other => {
+                return Err(ParseError::Unexpected(
+                    format!("{:?}", other),
+                    name_tok.span.start,
+                ));
+            }
         };
         self.eat(&Token::Colon)?;
         let ty = self.parse_type()?;
@@ -683,8 +696,16 @@ impl<'a> Parser<'a> {
         };
         self.eat(&Token::Colon)?;
         let ty = self.parse_type()?;
-        let end = self.toks.get(self.pos.saturating_sub(1)).map(|s| s.span.end).unwrap_or(start);
-        Ok(Param { name, ty, span: Span::new(start, end) })
+        let end = self
+            .toks
+            .get(self.pos.saturating_sub(1))
+            .map(|s| s.span.end)
+            .unwrap_or(start);
+        Ok(Param {
+            name,
+            ty,
+            span: Span::new(start, end),
+        })
     }
 
     fn parse_type(&mut self) -> Result<Type, ParseError> {
@@ -713,7 +734,10 @@ impl<'a> Parser<'a> {
                 let head_name = match &head.tok {
                     Token::Ident(s) => s.as_str(),
                     other => {
-                        return Err(ParseError::Unexpected(format!("{:?}", other), head.span.start));
+                        return Err(ParseError::Unexpected(
+                            format!("{:?}", other),
+                            head.span.start,
+                        ));
                     }
                 };
                 match head_name {
@@ -872,7 +896,10 @@ impl<'a> Parser<'a> {
                 let body = self.parse_expr()?;
                 let rp = self.eat(&Token::RParen)?;
                 Ok(Expr::new(
-                    ExprKind::Let { bindings, body: Box::new(body) },
+                    ExprKind::Let {
+                        bindings,
+                        body: Box::new(body),
+                    },
                     Span::new(start, rp.span.end),
                 ))
             }
@@ -1028,7 +1055,12 @@ impl<'a> Parser<'a> {
                 let callee_tok = self.bump().ok_or(ParseError::UnexpectedEof)?;
                 let callee = match &callee_tok.tok {
                     Token::Ident(s) => s.clone(),
-                    other => return Err(ParseError::Unexpected(format!("{:?}", other), callee_tok.span.start)),
+                    other => {
+                        return Err(ParseError::Unexpected(
+                            format!("{:?}", other),
+                            callee_tok.span.start,
+                        ));
+                    }
                 };
                 let mut args = Vec::new();
                 while !matches!(self.peek().map(|s| &s.tok), Some(Token::RParen)) {
@@ -1054,7 +1086,12 @@ impl<'a> Parser<'a> {
         let ty = self.parse_type()?;
         let value = self.parse_expr()?;
         let end = value.span.end;
-        Ok(Binding { name, ty, value, span: Span::new(start, end) })
+        Ok(Binding {
+            name,
+            ty,
+            value,
+            span: Span::new(start, end),
+        })
     }
 
     /// `(Variant body)` or `(Variant binding body)`
@@ -1321,7 +1358,10 @@ mod tests {
             variant_summary(&list),
             vec![
                 ("Nil", None),
-                ("Cons", Some(&Type::Box(Box::new(Type::Named("List".into())))))
+                (
+                    "Cons",
+                    Some(&Type::Box(Box::new(Type::Named("List".into()))))
+                )
             ]
         );
     }
@@ -1337,10 +1377,7 @@ mod tests {
         let wrapped = parse_enum("(enum E A: (Box Point))");
         assert_eq!(
             variant_summary(&wrapped),
-            vec![(
-                "A",
-                Some(&Type::Box(Box::new(Type::Named("Point".into()))))
-            )]
+            vec![("A", Some(&Type::Box(Box::new(Type::Named("Point".into())))))]
         );
 
         let followed_by_unit = parse_enum("(enum E A: i32 B)");
@@ -1353,7 +1390,10 @@ mod tests {
     #[test]
     fn parse_enum_explicit_payload_requires_type() {
         for src in ["(enum E A:)", "(enum E A: )"] {
-            assert!(parse(src).is_err(), "missing payload type should fail: {src}");
+            assert!(
+                parse(src).is_err(),
+                "missing payload type should fail: {src}"
+            );
         }
     }
 }

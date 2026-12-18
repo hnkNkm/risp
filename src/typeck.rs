@@ -14,7 +14,11 @@ pub enum TypeError {
     #[error("undefined type {0:?}")]
     UndefinedType(String, Span),
     #[error("type mismatch: expected {expected}, found {found}")]
-    Mismatch { expected: Type, found: Type, span: Span },
+    Mismatch {
+        expected: Type,
+        found: Type,
+        span: Span,
+    },
     #[error("arity mismatch for {name:?}: expected {expected}, got {got}")]
     Arity {
         name: String,
@@ -390,7 +394,10 @@ pub fn mangle_method(trait_name: &str, ty: &Type, method: &str) -> String {
 /// Mangle a monomorphized generic function.
 pub fn mangle_mono(name: &str, tys: &[Type]) -> String {
     let name_s = sanitize_ident_part(name);
-    let ty_parts: Vec<String> = tys.iter().map(|t| sanitize_ident_part(&t.to_string())).collect();
+    let ty_parts: Vec<String> = tys
+        .iter()
+        .map(|t| sanitize_ident_part(&t.to_string()))
+        .collect();
     format!("__risp_mono_{name_s}_{}", ty_parts.join("_"))
 }
 
@@ -1182,10 +1189,7 @@ impl TypeCk {
                     let sources = env[name].borrow_sources.clone();
                     for s in sources {
                         if !env.contains_key(&s) {
-                            return Err(TypeError::RefOutlivesSource {
-                                local: s,
-                                span,
-                            });
+                            return Err(TypeError::RefOutlivesSource { local: s, span });
                         }
                     }
                 }
@@ -1408,7 +1412,10 @@ impl TypeCk {
                     return Err(TypeError::MatchUnitBinding(arm.variant.clone(), arm.span));
                 }
                 (Some(_), None) => {
-                    return Err(TypeError::MatchMissingBinding(arm.variant.clone(), arm.span));
+                    return Err(TypeError::MatchMissingBinding(
+                        arm.variant.clone(),
+                        arm.span,
+                    ));
                 }
                 _ => {}
             }
@@ -1672,8 +1679,7 @@ impl TypeCk {
                     });
                 }
                 let is_eq = matches!(builtin.operands, Operands::EqualityCmp);
-                let allowed =
-                    is_numeric(&a) || a == Type::Bool || (is_eq && a == Type::Str);
+                let allowed = is_numeric(&a) || a == Type::Bool || (is_eq && a == Type::Str);
                 if !allowed {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
@@ -1969,11 +1975,7 @@ impl TypeCk {
 
         let mangled = self.instantiate_generic(&g, &type_args, &subst, call_span)?;
         let sig = self.fns[&mangled].clone();
-        for (param_ty, (arg, at)) in sig
-            .params
-            .iter()
-            .zip(args.iter().zip(arg_tys.iter()))
-        {
+        for (param_ty, (arg, at)) in sig.params.iter().zip(args.iter().zip(arg_tys.iter())) {
             expect_arg(param_ty, at, arg.span)?;
         }
         *callee = mangled;
@@ -2345,10 +2347,11 @@ mod tests {
             ("bool", "bool"),
             ("str", "str"),
         ] {
-            let src = format!(
-                "(defn main [] -> i32 (let [v: (Vec {ty}) (vec {ctor})] 0))"
+            let src = format!("(defn main [] -> i32 (let [v: (Vec {ty}) (vec {ctor})] 0))");
+            assert!(
+                check_src(&src).is_ok(),
+                "type {ty} should be allowed: {src}"
             );
-            assert!(check_src(&src).is_ok(), "type {ty} should be allowed: {src}");
         }
         let src = r#"
 (struct Holder [items: (Vec str)])
@@ -2453,7 +2456,10 @@ mod tests {
     0))
 "#
             );
-            assert!(check_src(&src).is_ok(), "type {ty} should be allowed: {src}");
+            assert!(
+                check_src(&src).is_ok(),
+                "type {ty} should be allowed: {src}"
+            );
         }
 
         let adt_and_generic = r#"
@@ -2483,7 +2489,11 @@ mod tests {
             ("rc-weak", "(Rc (Weak i32))", "(Rc (Weak i32))"),
             ("weak-weak", "(Weak (Weak i32))", "(Weak (Weak i32))"),
             ("weak-rc-unit", "(Weak (Rc unit))", "(Weak (Rc unit))"),
-            ("rc-box-weak", "(Rc (Box (Weak i32)))", "(Rc (Box (Weak i32)))"),
+            (
+                "rc-box-weak",
+                "(Rc (Box (Weak i32)))",
+                "(Rc (Box (Weak i32)))",
+            ),
             (
                 "rc-vec-weak",
                 "(Rc (Vec (Weak (Weak i32))))",
@@ -2612,7 +2622,9 @@ mod tests {
         ] {
             let err = check_src(src).expect_err("non-bare-self trait receiver should be rejected");
             match err {
-                TypeError::InvalidTraitMethodReceiver { trait_name, method, .. } => {
+                TypeError::InvalidTraitMethodReceiver {
+                    trait_name, method, ..
+                } => {
                     assert_eq!(trait_name, "Show");
                     assert_eq!(method, "show");
                 }
@@ -2653,7 +2665,10 @@ mod tests {
             let err = check_src(src).expect_err("non-bare-self impl receiver should be rejected");
             match err {
                 TypeError::InvalidImplMethodReceiver {
-                    trait_name, method, ty, ..
+                    trait_name,
+                    method,
+                    ty,
+                    ..
                 } => {
                     assert_eq!(trait_name, "Show");
                     assert_eq!(method, "show");
@@ -2727,26 +2742,14 @@ mod tests {
                 r#"(defn Box [T] [x: T] -> T x) (defn main [] -> i32 0)"#,
                 "Box",
             ),
-            (
-                r#"(def println: i32 1) (defn main [] -> i32 0)"#,
-                "println",
-            ),
+            (r#"(def println: i32 1) (defn main [] -> i32 0)"#, "println"),
             (
                 r#"(struct println [x: i32]) (defn main [] -> i32 (println 1))"#,
                 "println",
             ),
-            (
-                r#"(struct i32 [x: i32]) (defn main [] -> i32 0)"#,
-                "i32",
-            ),
-            (
-                r#"(enum if A) (defn main [] -> i32 0)"#,
-                "if",
-            ),
-            (
-                r#"(enum E println) (defn main [] -> i32 0)"#,
-                "println",
-            ),
+            (r#"(struct i32 [x: i32]) (defn main [] -> i32 0)"#, "i32"),
+            (r#"(enum if A) (defn main [] -> i32 0)"#, "if"),
+            (r#"(enum E println) (defn main [] -> i32 0)"#, "println"),
             (
                 r#"(extern "C" risp_foo [x: i32] -> i32) (defn main [] -> i32 0)"#,
                 "risp_foo",
@@ -2777,7 +2780,9 @@ mod tests {
                 TypeError::ReservedName(name, _) => {
                     assert_eq!(&name, expected, "src: {src}");
                 }
-                other => panic!("expected ReservedName for {expected:?}, got {other:?}\nsrc: {src}"),
+                other => {
+                    panic!("expected ReservedName for {expected:?}, got {other:?}\nsrc: {src}")
+                }
             }
         }
     }
@@ -2797,10 +2802,8 @@ mod tests {
     #[test]
     fn struct_constructor_does_not_shadow_builtin() {
         // The struct declaration itself is rejected; the call is never resolved as a ctor.
-        let err = check_src(
-            r#"(struct println [x: i32]) (defn main [] -> i32 (println 1))"#,
-        )
-        .expect_err("struct named like builtin must be rejected");
+        let err = check_src(r#"(struct println [x: i32]) (defn main [] -> i32 (println 1))"#)
+            .expect_err("struct named like builtin must be rejected");
         assert!(matches!(&err, TypeError::ReservedName(name, _) if name == "println"));
     }
 
@@ -2883,9 +2886,7 @@ mod tests {
     #[test]
     fn generic_inference_rejects_unit_type_argument() {
         for call in ["(id (do))", r#"(id (println "x"))"#] {
-            let src = format!(
-                r#"(defn id [T] [x: T] -> T x) (defn main [] -> i32 (do {call} 0))"#
-            );
+            let src = format!(r#"(defn id [T] [x: T] -> T x) (defn main [] -> i32 (do {call} 0))"#);
             let err = check_src(&src).expect_err("unit generic type arg should be rejected");
             match err {
                 TypeError::InvalidUnitPosition { what, .. } => {
@@ -2947,7 +2948,10 @@ mod tests {
 "#,
             boxed_i32(MAX_GENERIC_TYPE_DEPTH - 1)
         );
-        assert!(check_src(&allowed).is_ok(), "depth == MAX should be allowed");
+        assert!(
+            check_src(&allowed).is_ok(),
+            "depth == MAX should be allowed"
+        );
 
         let rejected = format!(
             r#"
@@ -3062,9 +3066,9 @@ mod tests {
                 TypeError::DuplicateParam(name, _) => {
                     assert_eq!(&name, expected, "src: {src}");
                 }
-                other => panic!(
-                    "expected DuplicateParam for {expected:?}, got {other:?}\nsrc: {src}"
-                ),
+                other => {
+                    panic!("expected DuplicateParam for {expected:?}, got {other:?}\nsrc: {src}")
+                }
             }
         }
     }
@@ -3090,10 +3094,9 @@ mod tests {
 
     #[test]
     fn forward_type_reference_validation_preserves_errors() {
-        let dup_struct = check_src(
-            "(struct A [x: i32]) (struct A [y: i32]) (defn main [] -> i32 0)",
-        )
-        .expect_err("duplicate struct name should be rejected");
+        let dup_struct =
+            check_src("(struct A [x: i32]) (struct A [y: i32]) (defn main [] -> i32 0)")
+                .expect_err("duplicate struct name should be rejected");
         assert!(
             matches!(&dup_struct, TypeError::Duplicate(name, _) if name == "A"),
             "unexpected error {dup_struct:?}"
@@ -3106,10 +3109,8 @@ mod tests {
             "unexpected error {cross_dup:?}"
         );
 
-        let unknown = check_src(
-            "(struct A [b: (Box Missing)]) (defn main [] -> i32 0)",
-        )
-        .expect_err("unknown forward type should be rejected");
+        let unknown = check_src("(struct A [b: (Box Missing)]) (defn main [] -> i32 0)")
+            .expect_err("unknown forward type should be rejected");
         assert!(
             matches!(&unknown, TypeError::UndefinedType(name, _) if name == "Missing"),
             "unexpected error {unknown:?}"
@@ -3781,9 +3782,7 @@ mod tests {
             "(defn bad [p: Point] -> (Weak (Ref Point)) 0)",
         ];
         for decl in cases {
-            let src = format!(
-                "(struct Point [x: i32])\n{decl}\n(defn main [] -> i32 0)\n"
-            );
+            let src = format!("(struct Point [x: i32])\n{decl}\n(defn main [] -> i32 0)\n");
             let err = check_src(&src).expect_err("wrapped Ref return should be rejected");
             assert!(
                 matches!(err, TypeError::CannotReturnRef(_)),
