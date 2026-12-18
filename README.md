@@ -179,6 +179,16 @@ ok: f64 cmp
 (import math)
 (math/add 2 3)
 
+;; 再エクスポート（resolve 時のエイリアス。canonical 定義は元の `mod/item` のまま）
+;; (reexport math)            ; math の全 export を現在の名前空間へ（例: math/add）
+;; (reexport math/add)        ; add を現在の名前空間へ
+;; (reexport math/add as sum) ; sum として現在の名前空間へ
+;; エントリファイルでは接頭辞なしの bare 名になる:
+;;   (reexport math) / (reexport math/add as sum) → (add 2 3) / (sum 2 3)
+;; `(reexport math as m)` のようなモジュール単位の別名は未対応（フラット名前空間）
+(reexport math)
+(add 2 3)
+
 ;; 条件分岐
 (if (< x 0) (- x) x)
 
@@ -235,7 +245,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | trait | `(trait Name (method [self ...] -> T)*)` / `(impl Name for T ...)`（静的ディスパッチ。先頭引数は bare `self` 可） |
 | ジェネリクス | `(defn f [T] [x: T] -> T ...)` / `(defn f [T: Trait] [x: T] -> ...)`（呼び出し時に単相化。struct/enum は未対応） |
 | マクロ | `(defmacro name [params] template)`（型検査前に展開。テンプレート導入の `let`/`match` 束縛は衛生化、自由識別子は呼び出し側解決。重複引数・名前衝突・arity・再帰展開深さを検証） |
-| モジュール | `(module name)` / `(import name)`（`name.rsp` を importer ディレクトリ → エントリのディレクトリ → `-I/--include` の指定順 → `RISP_PATH` の順で検索し最初のヒットを読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。REPL でも import 可） |
+| モジュール | `(module name)` / `(import name)` / `(reexport target [as alias])`（`name.rsp` を importer ディレクトリ → エントリのディレクトリ → `-I/--include` の指定順 → `RISP_PATH` の順で検索し最初のヒットを読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。再エクスポートは `(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)` の 3 形式で、`目標mod/alias`（エントリ・REPL では bare alias）から canonical な `origmod/item` へのエイリアスを resolve 時に張る。定義は複製せず、参照・型・trait bound・impl の trait/for 型・match variant・マクロテンプレートをローカル束縛による shadow を考慮して書き換える。exports は自モジュールのトップレベルグローバル（Function / GenericFunction / Const / Extern / Struct / Enum 型+variant / Trait / DefMacro）と再エクスポート alias で、推移的な連鎖と未ロードモジュールの暗黙ロードに対応。自身/循環参照・未知 item・既存定義/別再エクスポートとの alias 衝突・予約名の alias・`(reexport mod as alias)` はエラー。REPL でも import/reexport 可） |
 | FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換） |
 | 文字列 | `str-concat` / `str-len`（`str` は Rc） |
 | I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`） |
@@ -255,7 +265,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
   → Lexer
   → Parser (S式)
   → AST
-  → Resolve (import / module 接頭辞マージ)
+  → Resolve (import / module 接頭辞マージ / reexport エイリアス)
   → MacroExpand (defmacro)
   → TypeChecker
   → LLVM IR (inkwell)
@@ -282,7 +292,7 @@ risp build -I lib -I vendor main.rsp
 RISP_PATH=lib:vendor risp build main.rsp
 ```
 
-`-I/--include <DIR>` は全サブコマンドで使えるグローバルオプション（`risp -I lib build main.rsp` と `risp build -I lib main.rsp` の両方の位置に対応）。`(import name)` は 1) importer のディレクトリ、2) エントリファイルのディレクトリ、3) `-I` の指定順、4) `RISP_PATH` の指定順（プラットフォームのパス区切りで分割、空要素は無視）で `name.rsp` を探し、最初に見つかったものだけを読む。相対パスはカレントディレクトリ基準。複数ディレクトリに同名モジュールがあってもマージはしない。
+`-I/--include <DIR>` は全サブコマンドで使えるグローバルオプション（`risp -I lib build main.rsp` と `risp build -I lib main.rsp` の両方の位置に対応）。`(import name)` は 1) importer のディレクトリ、2) エントリファイルのディレクトリ、3) `-I` の指定順、4) `RISP_PATH` の指定順（プラットフォームのパス区切りで分割、空要素は無視）で `name.rsp` を探し、最初に見つかったものだけを読む。`(reexport mod/item)` 等が未ロードのモジュールを参照した場合も同じ探索順で暗黙ロードする。相対パスはカレントディレクトリ基準。複数ディレクトリに同名モジュールがあってもマージはしない。
 
 開発中は `cargo risp` エイリアス（`.cargo/config.toml` で定義）が便利:
 
@@ -302,8 +312,8 @@ risp> (add 1 2)
 risp> :quit
 ```
 
-- `defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` / `import` はセッションに蓄積される（`:clear` で破棄、`:defs` で一覧）。先頭の空行・行コメントは無視して定義を判定する
-- `(import name)` はカレントディレクトリ、`-I/--include`、`RISP_PATH` の順で `name.rsp` を解決して読み込み、以降の式・定義から `name/f` として利用できる。`(module …)` は従来どおり除去される
+- `defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` / `import` / `reexport` はセッションに蓄積される（`:clear` で破棄、`:defs` で一覧）。先頭の空行・行コメントは無視して定義を判定する
+- `(import name)` はカレントディレクトリ、`-I/--include`、`RISP_PATH` の順で `name.rsp` を解決して読み込み、以降の式・定義から `name/f` として利用できる。`(reexport …)` も同じ探索順で対象モジュールを解決し、エントリ同様に bare な alias（`(reexport lib/foo as bar)` → `(bar ...)`）として以降の式・定義から利用できる。`(module …)` は従来どおり除去される
 - それ以外の式は JIT 評価する。まず非表示ラッパー `(defn ... (do <expr> 0))` で型検査し、`println` 可能な値なら結果を表示する。unit や非表示型（集約・`Vec`/`Box` など）は副作用のみ実行して結果を表示しない
 - 括弧が閉じるまで複数行入力可。文字列リテラルと `;` 行コメントを無視して括弧を数え、コメント/空白だけの入力は評価しない
 - EOF 時に未完了の式が残っていればエラーとして報告する（黙って破棄しない）
@@ -407,7 +417,7 @@ cargo run -- run examples/hello.rsp
 - [x] 実行時安全性（配列境界・除算オーバーフロー・飽和キャスト）
 - [x] `Vec` の要素型拡張（`i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`。Rc/Weak の内側は payload-safe な型のみ。`Box` / `Named` / `Vec` の直接要素は将来の `vpop!` / `vget-ref` API が必要）
 - [x] モジュール検索パスの拡張（`-I/--include` / `RISP_PATH`、REPL import 対応）
-- [ ] 再エクスポート
+- [x] 再エクスポート（`(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)`。resolve 時エイリアスで推移的連鎖・REPL 対応）
 
 ## ライセンス
 

@@ -379,6 +379,13 @@ pub enum TopLevel {
         name: String,
         span: Span,
     },
+    /// `(reexport target [as alias])` — re-export a module, item, or item under
+    /// an alias. `target` is `mod` or `mod/item`. Stripped by resolve.
+    Reexport {
+        target: String,
+        alias: Option<String>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -37,7 +37,7 @@ lint / format: `cargo clippy` / `cargo fmt --check`（既定 rustfmt で整形�
 パイプライン（`src/main.rs` が接続）:
 
 ```
-.rsp → Lexer → Parser (S式) → AST → Resolve (module/import)
+.rsp → Lexer → Parser (S式) → AST → Resolve (module/import/reexport)
      → MacroExpand (defmacro) → TypeCk → Codegen (LLVM IR)
      → object file → cc リンク（runtime/risp_rt.c と）
 ```
@@ -48,13 +48,13 @@ lint / format: `cargo clippy` / `cargo fmt --check`（既定 rustfmt で整形�
 | Parser | `src/parser.rs` | 手書き再帰下降。トップレベルは `parse_toplevel`、特殊形式は `parse_expr` で分岐 |
 | AST | `src/ast.rs` | `Type` / `ExprKind` / `TopLevel`。関数呼び出し・builtin・struct/enum 構築はすべて `Call` に集約。`Expr.ty` に型検査結果が入る |
 | Builtins | `src/builtins.rs` | 組み込み呼び出し形式の単一情報源（`Arity` / `Operands` / `Lowering`）。typeck / codegen / macroexpand が共有。`SPECIAL_FORMS` もここで定義 |
-| Resolve | `src/resolve.rs` | `(import name)` は importer ディレクトリ → エントリディレクトリ → `-I/--include` 指定順 → `RISP_PATH` 指定順で `name.rsp` を検索し最初のヒットを読み込み、`name/` 接頭辞でマージ。`name` は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントのみ、循環・同名衝突は正規化パスで判定、import先のエラーは元ファイルの位置で表示。REPL ではカレントディレクトリ基準で同じ検索オプションを使用 |
+| Resolve | `src/resolve.rs` | `(import name)` は importer ディレクトリ → エントリディレクトリ → `-I/--include` 指定順 → `RISP_PATH` 指定順で `name.rsp` を検索し最初のヒットを読み込み、`name/` 接頭辞でマージ。`name` は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントのみ、循環・同名衝突は正規化パスで判定、import先のエラーは元ファイルの位置で表示。`(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)` は exports（自モジュールのトップレベルグローバル + 再エクスポート alias）から resolve 時エイリアスを張り、参照・型・trait bound・impl の trait/for 型・match variant・マクロテンプレートをローカル束縛の shadow を考慮して書き換える（定義は複製しない）。推移的連鎖・未ロードモジュールの暗黙ロード・衝突/未知 item/予約名/循環/`mod as alias` のエラーに対応。REPL ではカレントディレクトリ基準で同じ検索オプションを使用 |
 | MacroExpand | `src/macroexpand.rs` | 型検査前に展開。引数を先に展開し、テンプレート導入の `let`/`match` 束縛を gensym で衛生化（自由識別子は呼び出し側解決）。重複引数・名前衝突・arity・`set!` 対象・展開深さを検証 |
 | TypeCk | `src/typeck.rs` | 型検査 + 所有権/借用検査 + 予約名/unit値位置/重複引数/前方参照/main シグネチャ/単相化上限の検証。builtin の分岐は `check_call` |
 | Codegen | `src/codegen.rs` | 最大のファイル。IR 生成 + drop/retain + TCO。HashMap 走査に依存する IR 生成順（drop 関数本体など）はソートして決定的にする |
 | ランタイム | `runtime/risp_rt.{c,h}` | `risp_str_*` / `risp_rc_*` / `risp_vec_*`（型消去 Vec） / `risp_box_*` / 配列境界・算術失敗・飽和キャスト。build.rs が cc でビルドしリンク |
 | 診断 | `src/diagnostic.rs` | UTF-8 文字数ベースの行・列・キャレット表示（複数行スパンは先頭行末尾で clamp、EOF は最終行末尾） |
-| REPL | `src/repl.rs` | inkwell の JIT。定義蓄積（`import` 含む）・コメント考慮の複数行処理・非表示ラッパーで検証後、表示可能なら `println` ラッパーを実行（不可なら非表示ラッパーで副作用実行）。`import` は `-I`/`RISP_PATH` とカレントディレクトリで解決 |
+| REPL | `src/repl.rs` | inkwell の JIT。定義蓄積（`import` / `reexport` 含む）・コメント考慮の複数行処理・非表示ラッパーで検証後、表示可能なら `println` ラッパーを実行（不可なら非表示ラッパーで副作用実行）。`import` / `reexport` は `-I`/`RISP_PATH` とカレントディレクトリで解決し、REPL の再エクスポートは bare alias になる |
 
 ### メモリ管理（typeck と codegen をまたぐ）
 
@@ -88,7 +88,7 @@ e2e は `examples/*.rsp`（正常系、1機能1ファイル）と `examples/erro
 
 `tests/examples.rs` がこれらを走らせる。`;;! stdout:` を宣言した例は行数・順序も含めて完全一致、`exit:` / `error_at:` の不正ヘッダは失敗になる。一時ディレクトリはテストごとに一意で終了時に削除する。
 
-インライン unit test は lexer / parser / resolve / macroexpand / builtins / typeck / diagnostic / repl にある。統合テストは `tests/examples.rs`（e2e）、`tests/repl.rs`（piped REPL）、`tests/modules.rs`（モジュール診断・検索パス/REPL import）、`tests/runtime_checks.rs`（実行時 aborts/安全性）、`tests/determinism.rs`（`risp emit-llvm` のバイト一致）。codegen の HashMap 走査順が IR に出る箇所はソートなどの決定的順序を保つ。
+インライン unit test は lexer / parser / resolve / macroexpand / builtins / typeck / diagnostic / repl にある。統合テストは `tests/examples.rs`（e2e）、`tests/repl.rs`（piped REPL、import/reexport）、`tests/modules.rs`（モジュール診断・検索パス・再エクスポート）、`tests/runtime_checks.rs`（実行時 aborts/安全性）、`tests/determinism.rs`（`risp emit-llvm` のバイト一致）。codegen の HashMap 走査順が IR に出る箇所はソートなどの決定的順序を保つ。
 
 ## Git / PR 規約
 

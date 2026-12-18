@@ -156,6 +156,41 @@ impl<'a> Parser<'a> {
                     span: Span::new(start, end),
                 })
             }
+            "reexport" => {
+                let target_tok = self.bump().ok_or(ParseError::UnexpectedEof)?;
+                let target = match &target_tok.tok {
+                    Token::Ident(s) => s.clone(),
+                    other => {
+                        return Err(ParseError::Expected {
+                            expected: "re-export target",
+                            found: format!("{other:?}"),
+                            at: target_tok.span.start,
+                        });
+                    }
+                };
+                let mut alias = None;
+                if matches!(self.peek().map(|s| &s.tok), Some(Token::Ident(s)) if s == "as") {
+                    self.bump();
+                    let alias_tok = self.bump().ok_or(ParseError::UnexpectedEof)?;
+                    let name = match &alias_tok.tok {
+                        Token::Ident(s) => s.clone(),
+                        other => {
+                            return Err(ParseError::Expected {
+                                expected: "re-export alias",
+                                found: format!("{other:?}"),
+                                at: alias_tok.span.start,
+                            });
+                        }
+                    };
+                    alias = Some(name);
+                }
+                let end = self.eat(&Token::RParen)?.span.end;
+                Ok(TopLevel::Reexport {
+                    target,
+                    alias,
+                    span: Span::new(start, end),
+                })
+            }
             other => Err(ParseError::Unexpected(
                 format!("top-level form {:?}", other),
                 head.span.start,
@@ -1305,6 +1340,61 @@ mod tests {
         match &prog.items[2] {
             TopLevel::Function(f) => assert_eq!(f.name, "add"),
             other => panic!("expected Function, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_reexport_forms() {
+        let src = r#"
+        (reexport lib)
+        (reexport lib/foo)
+        (reexport lib/foo as bar)
+        (reexport m as x)
+        "#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.items.len(), 4);
+        match &prog.items[0] {
+            TopLevel::Reexport { target, alias, .. } => {
+                assert_eq!(target, "lib");
+                assert!(alias.is_none());
+            }
+            other => panic!("expected Reexport, got {other:?}"),
+        }
+        match &prog.items[1] {
+            TopLevel::Reexport { target, alias, .. } => {
+                assert_eq!(target, "lib/foo");
+                assert!(alias.is_none());
+            }
+            other => panic!("expected Reexport, got {other:?}"),
+        }
+        match &prog.items[2] {
+            TopLevel::Reexport { target, alias, .. } => {
+                assert_eq!(target, "lib/foo");
+                assert_eq!(alias.as_deref(), Some("bar"));
+            }
+            other => panic!("expected Reexport, got {other:?}"),
+        }
+        // Module alias is parsed and rejected later by resolve.
+        match &prog.items[3] {
+            TopLevel::Reexport { target, alias, .. } => {
+                assert_eq!(target, "m");
+                assert_eq!(alias.as_deref(), Some("x"));
+            }
+            other => panic!("expected Reexport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_reexport_rejects_missing_or_extra_tokens() {
+        for src in [
+            "(reexport)",
+            "(reexport lib extra)",
+            "(reexport lib/foo as)",
+            "(reexport lib/foo as bar extra)",
+            "(reexport 42)",
+            "(reexport lib/foo as 7)",
+        ] {
+            assert!(parse(src).is_err(), "should reject {src}");
         }
     }
 
