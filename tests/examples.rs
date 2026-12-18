@@ -1,18 +1,19 @@
 //! End-to-end tests for `examples/`.
 //!
 //! Two suites:
-//!   1. `examples_match_expectations` — happy-path examples in `examples/*.rsp`.
-//!      Builds, runs, compares stdout + exit code.
-//!      Headers:
-//!        ;;! stdout: <expected line>   (repeatable; matched line-by-line)
-//!        ;;! exit: <code>
 //!
-//!   2. `error_examples_match_diagnostics` — failure-path examples in
-//!      `examples/errors/*.rsp`. Compilation must fail with a diagnostic
-//!      pointing at the expected line:col.
-//!      Headers:
-//!        ;;! error_at: <line>:<col>
-//!        ;;! error_contains: <substring>   (repeatable)
+//! 1. `examples_match_expectations` — happy-path examples in `examples/*.rsp`.
+//!    Builds, runs, compares stdout + exit code.
+//!    Headers:
+//!    - `;;! stdout: <expected line>` (repeatable; matched line-by-line)
+//!    - `;;! exit: <code>`
+//!
+//! 2. `error_examples_match_diagnostics` — failure-path examples in
+//!    `examples/errors/*.rsp`. Compilation must fail with a diagnostic
+//!    pointing at the expected line:col.
+//!    Headers:
+//!    - `;;! error_at: <line>:<col>`
+//!    - `;;! error_contains: <substring>` (repeatable)
 
 use std::ffi::OsStr;
 use std::fs;
@@ -166,15 +167,15 @@ fn examples_match_expectations() {
             ));
         }
 
-        if let Some(want) = exp.exit {
-            if code != want {
-                failures.push(format!(
-                    "{}: exit code mismatch (expected {}, got {})",
-                    rsp.display(),
-                    want,
-                    code
-                ));
-            }
+        if let Some(want) = exp.exit
+            && code != want
+        {
+            failures.push(format!(
+                "{}: exit code mismatch (expected {}, got {})",
+                rsp.display(),
+                want,
+                code
+            ));
         }
     }
 

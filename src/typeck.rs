@@ -297,12 +297,11 @@ fn expect_arg(expected: &Type, found: &Type, span: Span) -> Result<(), TypeError
     if expected == found {
         return Ok(());
     }
-    if is_move_type(expected) {
-        if let Type::Ref(inner) = found {
-            if inner.as_ref() == expected {
-                return Err(TypeError::MoveOutOfRef(span));
-            }
-        }
+    if is_move_type(expected)
+        && let Type::Ref(inner) = found
+        && inner.as_ref() == expected
+    {
+        return Err(TypeError::MoveOutOfRef(span));
     }
     Err(TypeError::Mismatch {
         expected: expected.clone(),
@@ -649,10 +648,10 @@ impl TypeCk {
                         if !tp_names.insert(name.clone()) {
                             return Err(TypeError::Duplicate(name.clone(), g.span));
                         }
-                        if let Some(trait_name) = bound {
-                            if !self.traits.contains_key(trait_name) {
-                                return Err(TypeError::UndefinedTrait(trait_name.clone(), g.span));
-                            }
+                        if let Some(trait_name) = bound
+                            && !self.traits.contains_key(trait_name)
+                        {
+                            return Err(TypeError::UndefinedTrait(trait_name.clone(), g.span));
                         }
                     }
                     check_duplicate_params(&g.params)?;
@@ -782,14 +781,12 @@ impl TypeCk {
                         reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                         // Non-self params must match trait (after trait self is abstract).
                         let tp = &tsig.params[i];
-                        if i > 0 || tp.name != "self" {
-                            if p.ty != tp.ty {
-                                return Err(TypeError::Mismatch {
-                                    expected: tp.ty.clone(),
-                                    found: p.ty.clone(),
-                                    span: p.span,
-                                });
-                            }
+                        if (i > 0 || tp.name != "self") && p.ty != tp.ty {
+                            return Err(TypeError::Mismatch {
+                                expected: tp.ty.clone(),
+                                found: p.ty.clone(),
+                                span: p.span,
+                            });
                         }
                         self.resolve_type(&p.ty, p.span)?;
                         if matches!(p.ty, Type::Array { .. }) {
@@ -1023,10 +1020,11 @@ impl TypeCk {
         let ty = match &mut e.kind {
             ExprKind::Lit(l) => {
                 let ty = lit_type(l);
-                if let Lit::Int(v, _) = l {
-                    if ty == Type::I32 && (*v < i32::MIN as i64 || *v > i32::MAX as i64) {
-                        return Err(TypeError::IntLitOverflow(Type::I32, span));
-                    }
+                if let Lit::Int(v, _) = l
+                    && ty == Type::I32
+                    && (*v < i32::MIN as i64 || *v > i32::MAX as i64)
+                {
+                    return Err(TypeError::IntLitOverflow(Type::I32, span));
                 }
                 ty
             }
@@ -1961,14 +1959,14 @@ impl TypeCk {
                     span: call_span,
                 });
             }
-            if let Some(trait_name) = bound {
-                if !self.impls.contains(&(trait_name.clone(), ty.clone())) {
-                    return Err(TypeError::MissingImpl {
-                        trait_name: trait_name.clone(),
-                        ty,
-                        span: call_span,
-                    });
-                }
+            if let Some(trait_name) = bound
+                && !self.impls.contains(&(trait_name.clone(), ty.clone()))
+            {
+                return Err(TypeError::MissingImpl {
+                    trait_name: trait_name.clone(),
+                    ty,
+                    span: call_span,
+                });
             }
             type_args.push(ty);
         }

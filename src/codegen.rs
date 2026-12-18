@@ -610,10 +610,10 @@ impl<'ctx> Codegen<'ctx> {
                 let last = exprs.len() - 1;
                 for ex in &exprs[..last] {
                     let v = self.emit_expr(ex)?;
-                    if let (Some(dty), Some(sv)) = (ex.ty.as_ref(), v) {
-                        if self.needs_drop(dty) {
-                            self.emit_drop(sv, dty)?;
-                        }
+                    if let (Some(dty), Some(sv)) = (ex.ty.as_ref(), v)
+                        && self.needs_drop(dty)
+                    {
+                        self.emit_drop(sv, dty)?;
                     }
                 }
                 self.emit_tail(&exprs[last], ret_ty)
@@ -1114,7 +1114,7 @@ impl<'ctx> Codegen<'ctx> {
             .build_switch(tag, else_bb, &cases)
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
-        for ((_, pty, _), bb) in drop_variants.iter().zip(arm_bbs.into_iter()) {
+        for ((_, pty, _), bb) in drop_variants.iter().zip(arm_bbs) {
             self.builder.position_at_end(bb);
             let unpacked = self.unpack_payload(payload, pty)?;
             self.emit_drop(unpacked, pty)?;
@@ -1229,7 +1229,7 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
         let mut incoming: Vec<(BasicValueEnum<'ctx>, BasicBlock<'ctx>)> = Vec::new();
-        for ((_, pty, _), bb) in retain_variants.iter().zip(arm_bbs.into_iter()) {
+        for ((_, pty, _), bb) in retain_variants.iter().zip(arm_bbs) {
             self.builder.position_at_end(bb);
             let unpacked = self.unpack_payload(payload, pty)?;
             let retained = self.emit_retain(unpacked, pty)?;
@@ -1570,10 +1570,10 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     let v = self.emit_expr(ex)?;
                     if i != last_i {
-                        if let (Some(dty), Some(sv)) = (ex.ty.as_ref(), v) {
-                            if self.needs_drop(dty) {
-                                self.emit_drop(sv, dty)?;
-                            }
+                        if let (Some(dty), Some(sv)) = (ex.ty.as_ref(), v)
+                            && self.needs_drop(dty)
+                        {
+                            self.emit_drop(sv, dty)?;
                         }
                     } else {
                         last = v;
@@ -2212,7 +2212,7 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
         let mut incoming: Vec<(BasicValueEnum<'ctx>, BasicBlock<'ctx>)> = Vec::new();
-        for (arm, bb) in arms.iter().zip(arm_bbs.into_iter()) {
+        for (arm, bb) in arms.iter().zip(arm_bbs) {
             self.builder.position_at_end(bb);
             let info = self.variants[&arm.variant].clone();
             let stack_len = self.local_stack.len();
@@ -2257,10 +2257,10 @@ impl<'ctx> Codegen<'ctx> {
             let body_v = self.emit_expr(&arm.body)?;
 
             // Drop match binding before leaving the arm.
-            if let Some(slot) = &binding_slot {
-                if !self.block_terminated() {
-                    self.drop_local_and_zero(slot, "match.drop.bind")?;
-                }
+            if let Some(slot) = &binding_slot
+                && !self.block_terminated()
+            {
+                self.drop_local_and_zero(slot, "match.drop.bind")?;
             }
 
             let end_bb = self.builder.get_insert_block().unwrap();
