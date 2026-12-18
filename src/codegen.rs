@@ -189,6 +189,30 @@ impl<'ctx> Codegen<'ctx> {
             self.module
                 .add_function("risp_f32_to_i64", f32_to_i64_ty, None),
         );
+        let i32_to_str_ty = i8ptr_ty.fn_type(&[i32_ty.into()], false);
+        self.fns.insert(
+            "risp_i32_to_str".into(),
+            self.module
+                .add_function("risp_i32_to_str", i32_to_str_ty, None),
+        );
+        let i64_to_str_ty = i8ptr_ty.fn_type(&[self.context.i64_type().into()], false);
+        self.fns.insert(
+            "risp_i64_to_str".into(),
+            self.module
+                .add_function("risp_i64_to_str", i64_to_str_ty, None),
+        );
+        let f32_to_str_ty = i8ptr_ty.fn_type(&[f32_ty.into()], false);
+        self.fns.insert(
+            "risp_f32_to_str".into(),
+            self.module
+                .add_function("risp_f32_to_str", f32_to_str_ty, None),
+        );
+        let f64_to_str_ty = i8ptr_ty.fn_type(&[f64_ty.into()], false);
+        self.fns.insert(
+            "risp_f64_to_str".into(),
+            self.module
+                .add_function("risp_f64_to_str", f64_to_str_ty, None),
+        );
         let from_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
             "risp_str_from_cstr".into(),
@@ -2829,6 +2853,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_print(args, true)?;
                 Ok(None)
             }
+            Lowering::ToStr => Ok(Some(self.emit_to_str(&args[0])?.into())),
             Lowering::StrConcat => Ok(Some(self.emit_str_concat(args)?.into())),
             Lowering::StrLen => Ok(Some(self.emit_str_len(args)?.into())),
             Lowering::ArrayGet => Ok(Some(self.emit_aget(args)?)),
@@ -3007,8 +3032,13 @@ impl<'ctx> Codegen<'ctx> {
             .emit_expr(arg)?
             .ok_or_else(|| CodegenError::Internal("print arg".into()))?;
 
-        if ty == Type::Str {
-            let owned = v.into_pointer_value();
+        let owned_str = match &ty {
+            Type::Str => Some(v.into_pointer_value()),
+            Type::F64 => Some(self.rt_call1("risp_f64_to_str", v)?.into_pointer_value()),
+            Type::F32 => Some(self.rt_call1("risp_f32_to_str", v)?.into_pointer_value()),
+            _ => None,
+        };
+        if let Some(owned) = owned_str {
             let cstr = self.rt_call_ptr1("risp_str_cstr", owned)?;
             if newline {
                 let puts = self.fns["__puts"];
@@ -3030,14 +3060,6 @@ impl<'ctx> Codegen<'ctx> {
         let (fmt, arg_v): (&str, BasicMetadataValueEnum) = match &ty {
             Type::I32 => ("%d", v.into()),
             Type::I64 => ("%lld", v.into()),
-            Type::F64 => ("%g", v.into()),
-            Type::F32 => {
-                let ext = self
-                    .builder
-                    .build_float_ext(v.into_float_value(), self.context.f64_type(), "fpext")
-                    .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                ("%g", ext.into())
-            }
             Type::Bool => {
                 let true_s = self.intern_str("true");
                 let false_s = self.intern_str("false");
@@ -3048,7 +3070,9 @@ impl<'ctx> Codegen<'ctx> {
                 let ptr = selected.into_pointer_value();
                 ("%s", ptr.into())
             }
-            Type::Str
+            Type::F32
+            | Type::F64
+            | Type::Str
             | Type::Unit
             | Type::Array { .. }
             | Type::Named(_)
@@ -3071,6 +3095,30 @@ impl<'ctx> Codegen<'ctx> {
             .build_call(printf, &argv, "printfcall")
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
         Ok(())
+    }
+
+    fn emit_to_str(&mut self, arg: &Expr) -> Result<PointerValue<'ctx>, CodegenError> {
+        let ty = Self::expr_ty(arg)?.clone();
+        let v = self
+            .emit_expr(arg)?
+            .ok_or_else(|| CodegenError::Internal("to-str arg".into()))?;
+        match ty {
+            Type::Str => Ok(v.into_pointer_value()),
+            Type::Bool => {
+                let true_s = self.intern_str("true");
+                let false_s = self.intern_str("false");
+                let selected = self
+                    .builder
+                    .build_select(v.into_int_value(), true_s, false_s, "boolstr")
+                    .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+                self.rt_str_from_cstr(selected.into_pointer_value())
+            }
+            Type::I32 => Ok(self.rt_call1("risp_i32_to_str", v)?.into_pointer_value()),
+            Type::I64 => Ok(self.rt_call1("risp_i64_to_str", v)?.into_pointer_value()),
+            Type::F32 => Ok(self.rt_call1("risp_f32_to_str", v)?.into_pointer_value()),
+            Type::F64 => Ok(self.rt_call1("risp_f64_to_str", v)?.into_pointer_value()),
+            other => Err(CodegenError::Internal(format!("to-str on {other}"))),
+        }
     }
 
     fn emit_str_concat(&mut self, args: &[Expr]) -> Result<PointerValue<'ctx>, CodegenError> {

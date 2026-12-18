@@ -31,6 +31,12 @@ int risp_str_eq(RispString *a, RispString *b);
 /** Borrowed NUL-terminated pointer for printf/puts. */
 const char *risp_str_cstr(RispString *s);
 
+/** Format integers/floats as a newly allocated owned string (+1). */
+RispString *risp_i32_to_str(int32_t v);
+RispString *risp_i64_to_str(int64_t v);
+RispString *risp_f32_to_str(float v);
+RispString *risp_f64_to_str(double v);
+
 /** Report an out-of-bounds array access to stderr and abort. */
 void risp_array_bounds_fail(int idx, int len);
 

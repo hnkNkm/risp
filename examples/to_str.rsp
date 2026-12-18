@@ -1,0 +1,41 @@
+; `to-str` converts scalars/bool/str to an owned string; floats use shortest round-trip text.
+;;! stdout: n=42
+;;! stdout: 5000000000
+;;! stdout: true
+;;! stdout: false
+;;! stdout: hello
+;;! stdout: 42
+;;! stdout: 123456.789
+;;! stdout: 123456.789
+;;! stdout: 3.14
+;;! stdout: 3.14
+;;! stdout: 3.14
+;;! stdout: 0.1
+;;! stdout: 1e+20
+;;! stdout: nan
+;;! stdout: inf
+;;! stdout: -inf
+;;! stdout: -0
+;;! exit: 0
+
+(defn main [] -> i32
+  (let [s: str "hello"]
+    (do
+      (println (str-concat "n=" (to-str 42)))
+      (println (to-str 5000000000i64))
+      (println (to-str true))
+      (println (to-str false))
+      (println (to-str s))
+      (println (to-str (to-str 42)))
+      (println 123456.789)
+      (println (to-str 123456.789))
+      (println 3.14)
+      (println (to-str 3.14))
+      (println (to-str 3.14f32))
+      (println (to-str 0.1))
+      (println (to-str 100000000000000000000.0))
+      (println (to-str (/ 0.0 0.0)))
+      (println (to-str (/ 1.0 0.0)))
+      (println (to-str (/ -1.0 0.0)))
+      (println (to-str -0.0))
+      0)))
