@@ -373,7 +373,7 @@ cargo test                           # unit 184 + 統合 63 テスト
 cargo test --test examples           # e2e のみ（examples/*.rsp をビルド・実行・出力検証）
 cargo test --test repl               # piped REPL（worker 隔離・再定義・SourceMap 含む）
 cargo test --test modules            # モジュール解決・検索パス・再エクスポート・import 先診断
-cargo test --test runtime_checks     # 配列/Vec 境界・除算・キャスト・rc-deref・run の一時出力/信号
+cargo test --test runtime_checks     # 配列/Vec 境界・除算/オーバーフロー・rc-deref・run の一時出力/終了コード/シグナル/コンパイル失敗時の後始末
 cargo test --test determinism        # risp emit-llvm の決定性
 ```
 
