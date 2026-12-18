@@ -44,8 +44,8 @@ pub enum ResolveError {
         second: PathBuf,
         span: Span,
     },
-    #[error("circular import: {}", .0.join(" -> "))]
-    Cycle(Vec<String>),
+    #[error("circular import: {}", .cycle.join(" -> "))]
+    Cycle { cycle: Vec<String>, span: Span },
     #[error("module `{name}` not found (searched {})", searched.join(", "))]
     NotFound {
         name: String,
@@ -112,6 +112,7 @@ impl ResolveError {
             | ResolveError::InvalidModuleName { span: s, .. }
             | ResolveError::NameMismatch { span: s, .. }
             | ResolveError::ModuleNameCollision { span: s, .. }
+            | ResolveError::Cycle { span: s, .. }
             | ResolveError::NotFound { span: s, .. }
             | ResolveError::Io { span: s, .. }
             | ResolveError::InvalidReexportTarget { span: s, .. }
@@ -121,9 +122,7 @@ impl ResolveError {
             | ResolveError::UnknownReexportItem { span: s, .. }
             | ResolveError::ReexportCollision { span: s, .. }
             | ResolveError::ReexportUnavailable { span: s, .. } => Some(*s),
-            ResolveError::Cycle(_)
-            | ResolveError::InModule { .. }
-            | ResolveError::Frontend { .. } => None,
+            ResolveError::InModule { .. } | ResolveError::Frontend { .. } => None,
         }
     }
 }
@@ -457,7 +456,7 @@ impl<'a> Resolver<'a> {
         if self.stack.iter().any(|(_, p)| *p == key) {
             let mut cycle: Vec<String> = self.stack.iter().map(|(n, _)| n.clone()).collect();
             cycle.push(name.to_string());
-            return Err(ResolveError::Cycle(cycle));
+            return Err(ResolveError::Cycle { cycle, span: at });
         }
 
         if self.loaded.contains(&key) {
@@ -557,10 +556,10 @@ impl<'a> Resolver<'a> {
                 // A module naming itself is a cycle even when the declared name
                 // differs from the file stem and no matching `.rsp` exists.
                 if module == scope.current_module && matches!(&err, ResolveError::NotFound { .. }) {
-                    return Err(ResolveError::Cycle(vec![
-                        scope.current_module.to_string(),
-                        module,
-                    ]));
+                    return Err(ResolveError::Cycle {
+                        cycle: vec![scope.current_module.to_string(), module],
+                        span: decl.span,
+                    });
                 }
                 return Err(err);
             }
@@ -1465,18 +1464,62 @@ mod tests {
         tmp.write("b.rsp", "(module b)\n(import a)\n(defn fb [] -> i32 2)\n");
 
         let err = resolve_src(&entry).unwrap_err();
-        let cycle = match err {
-            ResolveError::Cycle(names) => names,
-            ResolveError::InModule { file, inner, .. } => {
+        let (cycle, span) = match &err {
+            ResolveError::Cycle { cycle, span } => (cycle.clone(), *span),
+            ResolveError::InModule {
+                file, src, inner, ..
+            } => {
                 assert!(file.ends_with("b.rsp"), "{file}");
-                match *inner {
-                    ResolveError::Cycle(names) => names,
+                assert!(src.contains("(import a)"), "{src}");
+                match inner.as_ref() {
+                    ResolveError::Cycle { cycle, span } => {
+                        assert_eq!(inner.span(), Some(*span));
+                        (cycle.clone(), *span)
+                    }
                     other => panic!("expected Cycle, got {other:?}"),
                 }
             }
             other => panic!("expected Cycle, got {other:?}"),
         };
         assert_eq!(cycle, vec!["main", "a", "b", "a"]);
+        assert!(
+            span.end > span.start,
+            "cycle span should be non-empty: {span:?}"
+        );
+        // The rendered error points at the offending `(import a)` in b.rsp.
+        let entry_src = "(import a)\n(defn main [] -> i32 0)\n";
+        let rendered = render_error("main.rsp", entry_src, &err);
+        assert!(rendered.contains("b.rsp:2:1"), "{rendered}");
+        assert!(rendered.contains("circular import"), "{rendered}");
+        assert!(rendered.contains("(import a)"), "{rendered}");
+        assert!(rendered.contains('^'), "{rendered}");
+        assert!(!rendered.contains("main.rsp:"), "{rendered}");
+    }
+
+    #[test]
+    fn direct_self_import_reports_entry_line_and_caret() {
+        let tmp = TempDir::new("self-import");
+        let entry = tmp.write("main.rsp", "(import main)\n(defn main [] -> i32 0)\n");
+        let err = resolve_src(&entry).unwrap_err();
+        let span = match &err {
+            ResolveError::Cycle { cycle, span } => {
+                assert_eq!(cycle.len(), 2);
+                assert!(cycle.iter().all(|n| n == "main"), "{cycle:?}");
+                *span
+            }
+            other => panic!("expected Cycle, got {other:?}"),
+        };
+        assert!(
+            span.end > span.start,
+            "cycle span should be non-empty: {span:?}"
+        );
+        assert_eq!(err.span(), Some(span));
+        let entry_src = "(import main)\n(defn main [] -> i32 0)\n";
+        let rendered = render_error("main.rsp", entry_src, &err);
+        assert!(rendered.contains("main.rsp:1:1"), "{rendered}");
+        assert!(rendered.contains("circular import"), "{rendered}");
+        assert!(rendered.contains("(import main)"), "{rendered}");
+        assert!(rendered.contains('^'), "{rendered}");
     }
 
     #[test]
@@ -2309,9 +2352,13 @@ mod tests {
             ResolveError::InModule { file, inner, .. } => {
                 assert!(file.ends_with("a.rsp"), "{file}");
                 match inner.as_ref() {
-                    ResolveError::Cycle(names) => {
-                        assert_eq!(names.first().map(String::as_str), Some("cycle"));
-                        assert_eq!(names.last().map(String::as_str), Some("a"));
+                    ResolveError::Cycle { cycle, span } => {
+                        assert_eq!(cycle.first().map(String::as_str), Some("cycle"));
+                        assert_eq!(cycle.last().map(String::as_str), Some("a"));
+                        assert!(
+                            span.end > span.start,
+                            "cycle span should be non-empty: {span:?}"
+                        );
                     }
                     other => panic!("expected Cycle, got {other:?}"),
                 }
@@ -2326,7 +2373,13 @@ mod tests {
             "(module custom)\n(reexport custom)\n(defn main [] -> i32 0)\n",
         );
         match resolve_src(&entry).unwrap_err() {
-            ResolveError::Cycle(names) => assert_eq!(names, vec!["custom", "custom"]),
+            ResolveError::Cycle { cycle, span } => {
+                assert_eq!(cycle, vec!["custom", "custom"]);
+                assert!(
+                    span.end > span.start,
+                    "cycle span should be non-empty: {span:?}"
+                );
+            }
             other => panic!("expected Cycle, got {other:?}"),
         }
     }

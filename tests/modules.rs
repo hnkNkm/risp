@@ -583,3 +583,40 @@ fn reexport_error_diagnostics_point_at_source() {
     assert!(!stderr.contains("not found"), "{stderr}");
     assert!(!stderr.contains("missing.rsp"), "{stderr}");
 }
+
+#[test]
+fn import_cycle_reports_importer_line_col_and_caret() {
+    let tmp = TempDir::new("import-cycle");
+    let entry = tmp.write("main.rsp", "(import a)\n(defn main [] -> i32 0)\n");
+    tmp.write("a.rsp", "(module a)\n(import b)\n(defn fa [] -> i32 1)\n");
+    tmp.write("b.rsp", "(module b)\n(import a)\n(defn fb [] -> i32 2)\n");
+
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("b.rsp:2:1"), "{stderr}");
+    assert!(stderr.contains("circular import"), "{stderr}");
+    assert!(stderr.contains("(import a)"), "{stderr}");
+    assert!(
+        stderr.lines().last().is_some_and(|l| l.contains('^')),
+        "missing caret: {stderr}"
+    );
+    assert!(!stderr.contains("main.rsp"), "{stderr}");
+}
+
+#[test]
+fn direct_self_import_reports_entry_line_col_and_caret() {
+    let tmp = TempDir::new("self-import");
+    let entry = tmp.write("main.rsp", "(import main)\n(defn main [] -> i32 0)\n");
+
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("main.rsp:1:1"), "{stderr}");
+    assert!(stderr.contains("circular import"), "{stderr}");
+    assert!(stderr.contains("(import main)"), "{stderr}");
+    assert!(
+        stderr.lines().last().is_some_and(|l| l.contains('^')),
+        "missing caret: {stderr}"
+    );
+}
