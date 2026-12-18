@@ -1,0 +1,7 @@
+; Should error: import names must be a single safe identifier segment.
+;;! error_at: 5:1
+;;! error_contains: invalid module name
+
+(import a/b)
+
+(defn main [] -> i32 0)
