@@ -50,8 +50,6 @@ pub enum TypeError {
         "ADT field/payload type {0} is not supported (named types must be wrapped in Box/Rc/Weak)"
     )]
     BadAdtField(Type, Span),
-    #[error("arrays cannot be used as function parameters or return types yet")]
-    ArrayInSignature(Span),
     #[error("`unit` cannot be used as {what}")]
     InvalidUnitPosition { what: &'static str, span: Span },
     #[error("unknown field {0:?} on type {1}")]
@@ -174,7 +172,6 @@ impl TypeError {
             | TypeError::AssignRef(_, s)
             | TypeError::BadArrayElem(_, s)
             | TypeError::BadAdtField(_, s)
-            | TypeError::ArrayInSignature(s)
             | TypeError::InvalidUnitPosition { span: s, .. }
             | TypeError::UnknownField(_, _, s)
             | TypeError::FieldOnNonStruct(_, s)
@@ -394,6 +391,72 @@ fn contains_ref(ty: &Type) -> bool {
         | Type::Rc(elem)
         | Type::Weak(elem) => contains_ref(elem),
         _ => false,
+    }
+}
+
+fn contains_array(ty: &Type) -> bool {
+    match ty {
+        Type::Array { .. } => true,
+        Type::Ref(inner) | Type::Box(inner) | Type::Rc(inner) | Type::Weak(inner) => {
+            contains_array(inner)
+        }
+        Type::Vec { elem } => contains_array(elem),
+        _ => false,
+    }
+}
+
+/// Validate array placement in a concrete type: elements must be supported
+/// scalar/bool types, and arrays cannot be wrapped in Box/Rc/Weak/Vec.
+fn validate_array_type_positions(ty: &Type, span: Span) -> Result<(), TypeError> {
+    match ty {
+        Type::Array { elem, .. } => {
+            if !elem.is_array_elem_allowed() {
+                return Err(TypeError::BadArrayElem((**elem).clone(), span));
+            }
+            validate_array_type_positions(elem, span)
+        }
+        Type::Vec { elem } => {
+            if !elem.is_vec_elem_allowed() {
+                return Err(TypeError::BadOperand {
+                    op: "Vec".into(),
+                    ty: elem.as_ref().clone(),
+                    span,
+                });
+            }
+            validate_array_type_positions(elem, span)
+        }
+        Type::Box(inner) => {
+            if contains_array(inner) {
+                return Err(TypeError::BadOperand {
+                    op: "Box".into(),
+                    ty: inner.as_ref().clone(),
+                    span,
+                });
+            }
+            validate_array_type_positions(inner, span)
+        }
+        Type::Rc(inner) => {
+            if contains_array(inner) {
+                return Err(TypeError::BadOperand {
+                    op: "Rc".into(),
+                    ty: inner.as_ref().clone(),
+                    span,
+                });
+            }
+            validate_array_type_positions(inner, span)
+        }
+        Type::Weak(inner) => {
+            if contains_array(inner) {
+                return Err(TypeError::BadOperand {
+                    op: "Weak".into(),
+                    ty: inner.as_ref().clone(),
+                    span,
+                });
+            }
+            validate_array_type_positions(inner, span)
+        }
+        Type::Ref(inner) => validate_array_type_positions(inner, span),
+        _ => Ok(()),
     }
 }
 
@@ -668,15 +731,9 @@ impl TypeCk {
                     }
                     for p in &m.params[1..] {
                         self.resolve_type(&p.ty, p.span)?;
-                        if matches!(p.ty, Type::Array { .. }) {
-                            return Err(TypeError::ArrayInSignature(p.span));
-                        }
                         reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                     }
                     self.resolve_type(&m.ret, m.span)?;
-                    if matches!(m.ret, Type::Array { .. }) {
-                        return Err(TypeError::ArrayInSignature(m.span));
-                    }
                     reject_ref_return(&m.ret, m.span)?;
                     self.trait_methods.insert(m.name.clone(), t.name.clone());
                 }
@@ -692,15 +749,9 @@ impl TypeCk {
                     check_duplicate_params(&f.params)?;
                     for p in &f.params {
                         self.resolve_type(&p.ty, p.span)?;
-                        if matches!(p.ty, Type::Array { .. }) {
-                            return Err(TypeError::ArrayInSignature(p.span));
-                        }
                         reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                     }
                     self.resolve_type(&f.ret, f.span)?;
-                    if matches!(f.ret, Type::Array { .. }) {
-                        return Err(TypeError::ArrayInSignature(f.span));
-                    }
                     reject_ref_return(&f.ret, f.span)?;
                     let sig = FnSig {
                         params: f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -724,15 +775,9 @@ impl TypeCk {
                     check_duplicate_params(&g.params)?;
                     for p in &g.params {
                         self.resolve_type_with_params(&p.ty, p.span, &tp_names)?;
-                        if matches!(p.ty, Type::Array { .. }) {
-                            return Err(TypeError::ArrayInSignature(p.span));
-                        }
                         reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
                     }
                     self.resolve_type_with_params(&g.ret, g.span, &tp_names)?;
-                    if matches!(g.ret, Type::Array { .. }) {
-                        return Err(TypeError::ArrayInSignature(g.span));
-                    }
                     reject_ref_return(&g.ret, g.span)?;
                     self.generic_fns.insert(g.name.clone(), g.clone());
                 }
@@ -857,14 +902,8 @@ impl TypeCk {
                             });
                         }
                         self.resolve_type(&p.ty, p.span)?;
-                        if matches!(p.ty, Type::Array { .. }) {
-                            return Err(TypeError::ArrayInSignature(p.span));
-                        }
                     }
                     self.resolve_type(&m.ret, m.span)?;
-                    if matches!(m.ret, Type::Array { .. }) {
-                        return Err(TypeError::ArrayInSignature(m.span));
-                    }
                     reject_ref_return(&m.ret, m.span)?;
 
                     let mangled = mangle_method(&ib.trait_name, &ib.for_ty, &m.name);
@@ -1022,6 +1061,7 @@ impl TypeCk {
     }
 
     fn resolve_type(&self, ty: &Type, span: Span) -> Result<(), TypeError> {
+        validate_array_type_positions(ty, span)?;
         match ty {
             Type::Named(n) => {
                 if self.structs.contains_key(n) || self.enums.contains_key(n) {
@@ -1035,16 +1075,7 @@ impl TypeCk {
             Type::Box(inner) | Type::Rc(inner) | Type::Weak(inner) => {
                 self.resolve_type(inner, span)
             }
-            Type::Vec { elem } => {
-                if !elem.is_vec_elem_allowed() {
-                    return Err(TypeError::BadOperand {
-                        op: "Vec".into(),
-                        ty: elem.as_ref().clone(),
-                        span,
-                    });
-                }
-                self.resolve_type(elem, span)
-            }
+            Type::Vec { elem } => self.resolve_type(elem, span),
             _ => Ok(()),
         }
     }
@@ -1064,9 +1095,43 @@ impl TypeCk {
                     Err(TypeError::UndefinedType(n.clone(), span))
                 }
             }
-            Type::Array { elem, .. } => self.resolve_type_with_params(elem, span, type_params),
+            Type::Array { elem, .. } => {
+                let elem_is_param =
+                    matches!(elem.as_ref(), Type::Named(n) if type_params.contains(n));
+                if !elem.is_array_elem_allowed() && !elem_is_param {
+                    return Err(TypeError::BadArrayElem((**elem).clone(), span));
+                }
+                self.resolve_type_with_params(elem, span, type_params)
+            }
             Type::Ref(inner) => self.resolve_type_with_params(inner, span, type_params),
-            Type::Box(inner) | Type::Rc(inner) | Type::Weak(inner) => {
+            Type::Box(inner) => {
+                if contains_array(inner) {
+                    return Err(TypeError::BadOperand {
+                        op: "Box".into(),
+                        ty: inner.as_ref().clone(),
+                        span,
+                    });
+                }
+                self.resolve_type_with_params(inner, span, type_params)
+            }
+            Type::Rc(inner) => {
+                if contains_array(inner) {
+                    return Err(TypeError::BadOperand {
+                        op: "Rc".into(),
+                        ty: inner.as_ref().clone(),
+                        span,
+                    });
+                }
+                self.resolve_type_with_params(inner, span, type_params)
+            }
+            Type::Weak(inner) => {
+                if contains_array(inner) {
+                    return Err(TypeError::BadOperand {
+                        op: "Weak".into(),
+                        ty: inner.as_ref().clone(),
+                        span,
+                    });
+                }
                 self.resolve_type_with_params(inner, span, type_params)
             }
             Type::Vec { elem } => {
@@ -2123,9 +2188,11 @@ impl TypeCk {
             })
             .collect();
         for p in &params {
+            validate_array_type_positions(&p.ty, p.span)?;
             reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
         }
         let ret = subst_type(&g.ret, subst);
+        validate_array_type_positions(&ret, g.span)?;
         reject_ref_return(&ret, g.span)?;
         let mut body = g.body.clone();
         subst_expr(&mut body, subst);
@@ -2632,6 +2699,113 @@ mod tests {
             ),
             "VecNew should reject invalid Rc inner via BadOperand"
         );
+    }
+
+    #[test]
+    fn arrays_are_allowed_in_function_trait_and_generic_signatures() {
+        let src = r#"
+(trait Bump
+  (bump [self, a: (Array i32 3)] -> (Array i32 3)))
+
+(impl Bump for i32
+  (bump [self, a: (Array i32 3)] -> (Array i32 3)
+    (do
+      (aset! a 0 (+ (aget a 0) self))
+      a)))
+
+(defn sum3 [a: (Array i32 3)] -> i32
+  (+ (aget a 0) (+ (aget a 1) (aget a 2))))
+
+(defn copy3 [a: (Array i32 3)] -> (Array i32 3)
+  a)
+
+(defn first2 [T] [a: (Array T 2)] -> T
+  (aget a 0))
+
+(defn id [T] [x: T] -> T x)
+
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)
+        b: (Array i32 3) (copy3 a)
+        c: (Array i32 3) (bump 1 a)
+        d: i64 (first2 (array i64 7i64 8i64))
+        e: (Array i32 2) (id (array i32 4 5))]
+    (do
+      (aset! a 0 9)
+      (if (and (= d 7i64)
+               (and (= (aget b 0) 1)
+                    (and (= (aget c 0) 2)
+                         (and (= (aget e 0) 4) (= (sum3 a) 14)))))
+        0
+        1))))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn extern_array_signatures_are_rejected() {
+        let param = r#"
+(extern "C" bad [a: (Array i32 3)] -> i32)
+(defn main [] -> i32 0)
+"#;
+        match check_src(param).expect_err("extern array param") {
+            TypeError::BadExternType(ty, _) => assert_eq!(ty.to_string(), "(Array i32 3)"),
+            other => panic!("expected BadExternType, got {other:?}"),
+        }
+
+        let ret = r#"
+(extern "C" bad [] -> (Array i32 3))
+(defn main [] -> i32 0)
+"#;
+        match check_src(ret).expect_err("extern array ret") {
+            TypeError::BadExternType(ty, _) => assert_eq!(ty.to_string(), "(Array i32 3)"),
+            other => panic!("expected BadExternType, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_signature_errors_cover_elements_lengths_and_wrappers() {
+        let bad_elem = r#"
+(defn f [a: (Array str 2)] -> i32 0)
+(defn main [] -> i32 0)
+"#;
+        assert!(matches!(
+            check_src(bad_elem).expect_err("bad array elem"),
+            TypeError::BadArrayElem(Type::Str, _)
+        ));
+
+        let mismatch = r#"
+(defn take [a: (Array i32 3)] -> i32 0)
+(defn main [] -> i32 (take (array i32 1 2)))
+"#;
+        match check_src(mismatch).expect_err("length mismatch") {
+            TypeError::Mismatch {
+                expected, found, ..
+            } => {
+                assert_eq!(expected.to_string(), "(Array i32 3)");
+                assert_eq!(found.to_string(), "(Array i32 2)");
+            }
+            other => panic!("expected Mismatch, got {other:?}"),
+        }
+
+        for (ty, expected_op) in [
+            ("(Box (Array i32 2))", "Box"),
+            ("(Rc (Array i32 2))", "Rc"),
+            ("(Weak (Array i32 2))", "Weak"),
+            ("(Vec (Array i32 2))", "Vec"),
+        ] {
+            let src = format!("(defn f [a: {ty}] -> i32 0)\n(defn main [] -> i32 0)\n");
+            match check_src(&src).expect_err("wrapped array should be rejected") {
+                TypeError::BadOperand { op, .. } => assert_eq!(op, expected_op, "{ty}"),
+                other => panic!("{ty}: expected BadOperand, got {other:?}"),
+            }
+        }
+
+        assert!(matches!(
+            check_src("(defn main [] -> (Array i32 2) (array i32 1 2))")
+                .expect_err("main array return"),
+            TypeError::InvalidMainSignature { .. }
+        ));
     }
 
     #[test]

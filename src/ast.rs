@@ -30,7 +30,8 @@ pub enum Type {
     Bool,
     Str,
     Unit,
-    /// Fixed-length array. Values are represented as pointers to stack storage.
+    /// Fixed-length array. Lowered to the LLVM first-class aggregate
+    /// `[N x T]`; Copy by value (assignments, arguments, and returns copy).
     Array {
         elem: Box<Type>,
         len: u32,

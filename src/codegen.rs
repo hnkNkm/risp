@@ -399,6 +399,7 @@ impl<'ctx> Codegen<'ctx> {
                 BasicTypeEnum::FloatType(t) => t.fn_type(&param_tys, false),
                 BasicTypeEnum::PointerType(t) => t.fn_type(&param_tys, false),
                 BasicTypeEnum::StructType(t) => t.fn_type(&param_tys, false),
+                BasicTypeEnum::ArrayType(t) => t.fn_type(&param_tys, false),
                 _ => unreachable!(),
             },
         }
@@ -428,12 +429,10 @@ impl<'ctx> Codegen<'ctx> {
             Type::F32 => self.context.f32_type().into(),
             Type::F64 => self.context.f64_type().into(),
             Type::Bool => self.context.bool_type().into(),
-            Type::Str
-            | Type::Array { .. }
-            | Type::Box(_)
-            | Type::Vec { .. }
-            | Type::Rc(_)
-            | Type::Weak(_) => self.context.ptr_type(AddressSpace::default()).into(),
+            Type::Str | Type::Box(_) | Type::Vec { .. } | Type::Rc(_) | Type::Weak(_) => {
+                self.context.ptr_type(AddressSpace::default()).into()
+            }
+            Type::Array { elem, len } => llvm_array_type(self.context, elem, *len).into(),
             Type::Named(n) if self.structs.contains_key(n) => self.llvm_struct_ty(n).into(),
             Type::Named(n) if self.enums.contains_key(n) => self.llvm_enum_ty().into(),
             Type::Named(n) => panic!("unknown named type {n}"),
@@ -449,6 +448,7 @@ impl<'ctx> Codegen<'ctx> {
             BasicTypeEnum::FloatType(t) => t.into(),
             BasicTypeEnum::PointerType(t) => t.into(),
             BasicTypeEnum::StructType(t) => t.into(),
+            BasicTypeEnum::ArrayType(t) => t.into(),
             _ => unreachable!(),
         }
     }
@@ -716,16 +716,13 @@ impl<'ctx> Codegen<'ctx> {
             Some(inst) => tmp_builder.position_before(&inst),
             None => tmp_builder.position_at_end(entry),
         }
-        if let Type::Array { elem, len } = ty {
-            let at = llvm_array_type(self.context, elem, *len);
-            return tmp_builder.build_alloca(at, name).unwrap();
-        }
         let bt = self.llvm_basic(ty);
         let alloca = match bt {
             BasicTypeEnum::IntType(t) => tmp_builder.build_alloca(t, name).unwrap(),
             BasicTypeEnum::FloatType(t) => tmp_builder.build_alloca(t, name).unwrap(),
             BasicTypeEnum::PointerType(t) => tmp_builder.build_alloca(t, name).unwrap(),
             BasicTypeEnum::StructType(t) => tmp_builder.build_alloca(t, name).unwrap(),
+            BasicTypeEnum::ArrayType(t) => tmp_builder.build_alloca(t, name).unwrap(),
             _ => panic!("unsupported alloca type"),
         };
         // Droppable slots start zeroed so release-before-store is safe.
@@ -1430,10 +1427,7 @@ impl<'ctx> Codegen<'ctx> {
             },
             ExprKind::Var(name) => {
                 if let Some(slot) = self.locals.get(name).cloned() {
-                    // Array locals store the alloca address itself (no load).
-                    if matches!(slot.ty, Type::Array { .. }) {
-                        Ok(Some(slot.ptr.into()))
-                    } else if self.needs_drop(&slot.ty) || is_move_type(&slot.ty) {
+                    if self.needs_drop(&slot.ty) || is_move_type(&slot.ty) {
                         Ok(Some(self.load_owned(slot.ptr, &slot.ty, mode)?))
                     } else {
                         let bt = self.llvm_basic(&slot.ty);
@@ -1597,19 +1591,7 @@ impl<'ctx> Codegen<'ctx> {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| CodegenError::Internal(format!("set! unresolved {name}")))?;
-                if matches!(slot.ty, Type::Array { .. }) {
-                    // Rebind the local to a new array pointer (no element-wise copy).
-                    self.locals.insert(
-                        name.clone(),
-                        LocalSlot {
-                            ptr: v.into_pointer_value(),
-                            ty: slot.ty,
-                            is_param: slot.is_param,
-                        },
-                    );
-                } else {
-                    self.store_owned(slot.ptr, v, &slot.ty)?;
-                }
+                self.store_owned(slot.ptr, v, &slot.ty)?;
                 Ok(None)
             }
             ExprKind::While { cond, body } => {
@@ -1635,9 +1617,7 @@ impl<'ctx> Codegen<'ctx> {
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?;
                 Ok(None)
             }
-            ExprKind::ArrayLit { elem_ty, elems } => {
-                Ok(Some(self.emit_array_lit(elem_ty, elems)?.into()))
-            }
+            ExprKind::ArrayLit { elem_ty, elems } => Ok(Some(self.emit_array_lit(elem_ty, elems)?)),
             ExprKind::BoxOf { expr } => Ok(Some(self.emit_box_of(expr)?)),
             ExprKind::VecNew { elem_ty } => Ok(Some(self.emit_vec_new(elem_ty)?)),
             ExprKind::Field { base, field } => Ok(Some(self.emit_field(base, field, mode)?)),
@@ -1721,9 +1701,6 @@ impl<'ctx> Codegen<'ctx> {
     fn emit_place_arg(&mut self, e: &Expr) -> Result<(BasicValueEnum<'ctx>, bool), CodegenError> {
         if let Some(ptr) = self.emit_place_ptr(e)? {
             let ty = Self::expr_ty(e)?.clone();
-            if matches!(ty, Type::Array { .. }) {
-                return Ok((ptr.into(), false));
-            }
             let v = self.load_owned(ptr, &ty, ValueUse::Place)?;
             Ok((v, false))
         } else {
@@ -2309,18 +2286,14 @@ impl<'ctx> Codegen<'ctx> {
         Ok(Some(phi.as_basic_value()))
     }
 
-    /// Bind a `let` local. Arrays keep the pointer from the initializer (no copy).
+    /// Bind a `let` local. Every binding gets its own entry alloca; arrays and
+    /// other aggregates are stored by value so later mutation cannot alias.
     fn bind_local(&mut self, fv: FunctionValue<'ctx>, b: &Binding) -> Result<(), CodegenError> {
         let v = self
             .emit_expr(&b.value)?
             .ok_or_else(|| CodegenError::Internal("let value".into()))?;
-        let ptr = if matches!(b.ty, Type::Array { .. }) {
-            v.into_pointer_value()
-        } else {
-            let alloca = self.create_entry_alloca(fv, &b.name, &b.ty);
-            self.store_owned(alloca, v, &b.ty)?;
-            alloca
-        };
+        let ptr = self.create_entry_alloca(fv, &b.name, &b.ty);
+        self.store_owned(ptr, v, &b.ty)?;
         let slot = LocalSlot {
             ptr,
             ty: b.ty.clone(),
@@ -2335,40 +2308,48 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         elem_ty: &Type,
         elems: &[Expr],
-    ) -> Result<PointerValue<'ctx>, CodegenError> {
+    ) -> Result<BasicValueEnum<'ctx>, CodegenError> {
         let len = elems.len() as u32;
+        let arr_ty = llvm_array_type(self.context, elem_ty, len);
+        let mut agg = arr_ty.get_undef();
+        for (i, el) in elems.iter().enumerate() {
+            let v = self
+                .emit_expr(el)?
+                .ok_or_else(|| CodegenError::Internal("array elem".into()))?;
+            agg = self
+                .builder
+                .build_insert_value(agg, v, i as u32, "arr")
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?
+                .into_array_value();
+        }
+        Ok(agg.into())
+    }
+
+    /// Pointer to array storage for `aget` / `aset!`. A local `Var` array is
+    /// addressed in place; any other array expression is evaluated as an
+    /// aggregate value and copied into an entry temporary. The array expression
+    /// is always evaluated before the index/value.
+    fn emit_array_ptr(&mut self, e: &Expr) -> Result<PointerValue<'ctx>, CodegenError> {
+        if let ExprKind::Var(name) = &e.kind
+            && let Some(slot) = self.locals.get(name)
+        {
+            return Ok(slot.ptr);
+        }
+        let arr_ty = Self::expr_ty(e)?.clone();
+        let v = self
+            .emit_expr(e)?
+            .ok_or_else(|| CodegenError::Internal("array expr".into()))?;
         let fv = self
             .builder
             .get_insert_block()
             .unwrap()
             .get_parent()
             .unwrap();
-        let arr_ty = llvm_array_type(self.context, elem_ty, len);
-        let alloca = {
-            let entry = fv.get_first_basic_block().unwrap();
-            let tmp_builder = self.context.create_builder();
-            match entry.get_first_instruction() {
-                Some(inst) => tmp_builder.position_before(&inst),
-                None => tmp_builder.position_at_end(entry),
-            }
-            tmp_builder.build_alloca(arr_ty, "arrtmp").unwrap()
-        };
-        let zero = self.context.i32_type().const_int(0, false);
-        for (i, el) in elems.iter().enumerate() {
-            let v = self
-                .emit_expr(el)?
-                .ok_or_else(|| CodegenError::Internal("array elem".into()))?;
-            let idx = self.context.i32_type().const_int(i as u64, false);
-            let ep = unsafe {
-                self.builder
-                    .build_in_bounds_gep(arr_ty, alloca, &[zero, idx], "elemptr")
-                    .map_err(|e| CodegenError::Llvm(e.to_string()))?
-            };
-            self.builder
-                .build_store(ep, v)
-                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-        }
-        Ok(alloca)
+        let ptr = self.create_entry_alloca(fv, "arrtmp", &arr_ty);
+        self.builder
+            .build_store(ptr, v)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        Ok(ptr)
     }
 
     /// Emit a runtime check that `0 <= idx < len`, branching to an abort block
@@ -2423,10 +2404,7 @@ impl<'ctx> Codegen<'ctx> {
         let Type::Array { elem, len } = arr_ast_ty else {
             return Err(CodegenError::Internal("aget on non-array".into()));
         };
-        let arr_ptr = self
-            .emit_expr(&args[0])?
-            .ok_or_else(|| CodegenError::Internal("aget arr".into()))?
-            .into_pointer_value();
+        let arr_ptr = self.emit_array_ptr(&args[0])?;
         let idx = self
             .emit_expr(&args[1])?
             .ok_or_else(|| CodegenError::Internal("aget idx".into()))?
@@ -2450,10 +2428,7 @@ impl<'ctx> Codegen<'ctx> {
         let Type::Array { elem, len } = arr_ast_ty else {
             return Err(CodegenError::Internal("aset! on non-array".into()));
         };
-        let arr_ptr = self
-            .emit_expr(&args[0])?
-            .ok_or_else(|| CodegenError::Internal("aset! arr".into()))?
-            .into_pointer_value();
+        let arr_ptr = self.emit_array_ptr(&args[0])?;
         let idx = self
             .emit_expr(&args[1])?
             .ok_or_else(|| CodegenError::Internal("aset! idx".into()))?
@@ -3317,6 +3292,36 @@ mod tests {
         assert!(
             !plain_body.contains("call i32 @plain("),
             "non-Ref function should keep self-TCO:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn array_abi_uses_aggregate_types_and_phis() {
+        let ir = compile_ir(
+            r#"
+(defn swap2 [a: (Array i32 2)] -> (Array i32 2)
+  (array i32 (aget a 1) (aget a 0)))
+
+(enum Wrapped Only i32)
+
+(defn pick_match [n: i32] -> (Array i32 2)
+  (match (Only n)
+    (Only x (array i32 x x))))
+
+(defn main [] -> i32
+  (let [a: (Array i32 2) (swap2 (array i32 1 2))
+        b: (Array i32 2) (if true (array i32 3 4) (array i32 5 6))
+        c: (Array i32 2) (pick_match 7)]
+    (+ (+ (aget a 0) (aget b 1)) (aget c 0))))
+"#,
+        );
+        assert!(
+            ir.contains("define [2 x i32] @swap2([2 x i32]"),
+            "array params/returns must use LLVM aggregate types:\n{ir}"
+        );
+        assert!(
+            ir.contains("phi [2 x i32]"),
+            "array if/match results must be aggregate phis:\n{ir}"
         );
     }
 

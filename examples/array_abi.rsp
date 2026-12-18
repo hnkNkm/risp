@@ -1,0 +1,75 @@
+; Fixed-length arrays in function ABI: by-value copy semantics.
+;;! stdout: ok: array-abi
+;;! exit: 0
+
+(trait Bump
+  (bump [self, a: (Array i32 2)] -> (Array i32 2)))
+
+(impl Bump for i32
+  (bump [self, a: (Array i32 2)] -> (Array i32 2)
+    (do
+      (aset! a 0 (+ (aget a 0) self))
+      a)))
+
+(defn sum3 [a: (Array i32 3)] -> i32
+  (+ (aget a 0) (+ (aget a 1) (aget a 2))))
+
+(defn overwrite [a: (Array i32 3)] -> (Array i32 3)
+  (do
+    (aset! a 0 99)
+    a))
+
+(defn make_pair [x: i32, y: i32] -> (Array i32 2)
+  (array i32 x y))
+
+(defn first2 [T] [a: (Array T 2)] -> T
+  (aget a 0))
+
+(defn countdown [n: i32, a: (Array i32 2)] -> (Array i32 2)
+  (if (<= n 0)
+    a
+    (countdown (- n 1)
+      (array i32 (+ (aget a 0) 1) (+ (aget a 1) 2)))))
+
+(defn failed [ok: bool] -> i32
+  (if ok 0 1))
+
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)
+        s: i32 (sum3 a)
+        b: (Array i32 3) (overwrite a)
+        c: (Array i32 3) a
+        d: (Array i32 2) (make_pair 7 8)
+        e: (Array i32 2) (countdown 3 (array i32 0 0))
+        f: (Array i32 2) (bump 10 (array i32 1 2))
+        g: (Array i32 2) (if true (make_pair 4 5) (make_pair 6 7))
+        h: i64 (first2 (array i64 30i64 40i64))
+        flags: (Array bool 2) (array bool true false)
+        fs: (Array f64 2) (array f64 1.5 2.5)]
+    (do
+      (aset! d 0 70)
+      (aset! (make_pair 5 6) 0 1)
+      (set! c a)
+      (aset! c 1 20)
+      (aset! g 1 50)
+      (let [fails: i32 (+
+                         (failed (= s 6))
+                         (failed (= (aget a 0) 1))
+                         (failed (= (aget b 0) 99))
+                         (failed (= (aget b 1) 2))
+                         (failed (= (aget c 1) 20))
+                         (failed (= (aget d 0) 70))
+                         (failed (= (aget d 1) 8))
+                         (failed (= (aget e 0) 3))
+                         (failed (= (aget e 1) 6))
+                         (failed (= (aget f 0) 11))
+                         (failed (= (aget g 0) 4))
+                         (failed (= (aget g 1) 50))
+                         (failed (= h 30i64))
+                         (failed (= (aget flags 0) true))
+                         (failed (= (aget flags 1) false))
+                         (failed (= (+ (aget fs 0) (aget fs 1)) 4.0))
+                         (failed (= (alen a) 3)))]
+        (if (= fails 0)
+          (do (println "ok: array-abi") 0)
+          (do (println "FAIL: array-abi") 1))))))
