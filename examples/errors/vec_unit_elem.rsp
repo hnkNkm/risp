@@ -1,0 +1,7 @@
+; Vec element unit is still rejected.
+;;! error_at: 6:9
+;;! error_contains: operator "Vec" cannot be applied to unit
+
+(defn main [] -> i32
+  (let [v: (Vec unit) (vec unit)]
+    0))

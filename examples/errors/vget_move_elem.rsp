@@ -1,0 +1,11 @@
+; vget cannot copy move elements; use vpop! or vget-ref.
+;;! error_at: 11:13
+;;! error_contains: vget cannot copy move element Point; use vpop! or vget-ref
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1 2))
+      (vget v 0))))

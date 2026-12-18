@@ -228,6 +228,14 @@ void *risp_vec_get_ptr(RispVec *v, int idx) {
     return v->data + (size_t)idx * v->elem_size;
 }
 
+void *risp_vec_pop_ptr(RispVec *v) {
+    if (!v || v->len == 0) {
+        risp_vec_fail("cannot pop from an empty vector");
+    }
+    v->len--;
+    return v->data + v->len * v->elem_size;
+}
+
 void risp_vec_free_raw(RispVec *v) {
     if (!v) {
         return;

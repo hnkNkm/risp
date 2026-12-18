@@ -1,0 +1,7 @@
+; vget-ref only works on Vec elements with a Named type.
+;;! error_at: 7:15
+;;! error_contains: operator "vget-ref" cannot be applied to i32
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget-ref v 0)))

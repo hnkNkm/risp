@@ -288,6 +288,27 @@ fn repl_piped_runtime_ops() {
 }
 
 #[test]
+fn repl_vpop_uses_jit_runtime_mapping() {
+    let out = run_repl(
+        &[],
+        None,
+        "(let [v: (Vec i32) (vec i32)] (do (vpush! v 7) (vpop! v)))\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.ends_with('7')),
+        "missing result 7 in stdout:\n{stdout}"
+    );
+}
+
+#[test]
 fn repl_import_from_include_dir() {
     let tmp = TempDir::new("repl-include");
     tmp.write(

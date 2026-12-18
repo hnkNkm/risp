@@ -42,8 +42,9 @@ pub enum Type {
     Ref(Box<Type>),
     /// Unique heap box. Written `(Box T)`.
     Box(Box<Type>),
-    /// Dynamic vector. Written `(Vec T)`. Elements are copy scalars, refcounted
-    /// `str`, or `Rc`/`Weak` wrapping a payload-safe inner type.
+    /// Dynamic vector. Written `(Vec T)`. Elements may be copy scalars, `str`,
+    /// `Named` types, `Box`/`Rc`/`Weak` wrapping a payload-safe inner type, or
+    /// nested `Vec` with allowed elements.
     Vec {
         elem: Box<Type>,
     },
@@ -82,16 +83,19 @@ impl Type {
         )
     }
 
-    /// Vec elements support copy scalars, refcounted `str`, and `Rc`/`Weak`
-    /// wrapping a payload-safe inner type.
-    /// Move/refcounted-nested elements (`Box`/`Named`/`Vec`/`Ref`/`Array`) and
-    /// `unit` are rejected directly until a `vpop!`/`vget-ref` API lands.
+    /// Vec elements support copy scalars/`bool`, refcounted `str`, `Named`
+    /// types, `Box`/`Rc`/`Weak` wrapping a payload-safe inner type, and nested
+    /// `Vec` whose element type is itself allowed. Copy elements can be read
+    /// with `vget`; move elements (`Named`/`Box`/`Vec`) are transferred with
+    /// `vpop!` or borrowed in place with `vget-ref`. `unit`, `Array`, `Ref`,
+    /// and invalid wrapper payloads are rejected.
     pub fn is_vec_elem_allowed(&self) -> bool {
-        if self.is_array_elem_allowed() || matches!(self, Type::Str) {
+        if self.is_array_elem_allowed() || matches!(self, Type::Str | Type::Named(_)) {
             return true;
         }
         match self {
-            Type::Rc(inner) | Type::Weak(inner) => inner.is_rc_payload_allowed(),
+            Type::Box(inner) | Type::Rc(inner) | Type::Weak(inner) => inner.is_rc_payload_allowed(),
+            Type::Vec { elem } => elem.is_vec_elem_allowed(),
             _ => false,
         }
     }
@@ -111,7 +115,9 @@ impl Type {
     }
 
     /// Fields / enum payloads in ADTs.
-    /// Allows primitives, `str`, `Box`/`Rc`/`Weak`/`Vec` (inners may be `Named` for recursion).
+    /// Allows primitives, `str`, `Box`/`Rc`/`Weak`, and `Vec` whose element is
+    /// allowed by `is_vec_elem_allowed` (including `Named` for recursion such
+    /// as `(struct Node [children: (Vec Node)])`).
     pub fn is_adt_field_allowed(&self) -> bool {
         if self.is_array_elem_allowed() || matches!(self, Type::Str) {
             return true;

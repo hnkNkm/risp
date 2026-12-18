@@ -257,6 +257,12 @@ impl<'ctx> Codegen<'ctx> {
             self.module
                 .add_function("risp_vec_get_ptr", vec_get_ty, None),
         );
+        let vec_pop_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
+        self.fns.insert(
+            "risp_vec_pop_ptr".into(),
+            self.module
+                .add_function("risp_vec_pop_ptr", vec_pop_ty, None),
+        );
         let vec_len_ty = i32_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
             "risp_vec_len".into(),
@@ -1736,12 +1742,52 @@ impl<'ctx> Codegen<'ctx> {
         Ok(())
     }
 
+    fn emit_vpop(&mut self, args: &[Expr]) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        let vec_ty = Self::expr_ty(&args[0])?.clone();
+        let Type::Vec { elem } = &vec_ty else {
+            return Err(CodegenError::Internal("vpop! on non-Vec".into()));
+        };
+        let elem_ty = (**elem).clone();
+        let (vec_v, owned) = self.emit_place_arg(&args[0])?;
+        let pop_fn = self.fns["risp_vec_pop_ptr"];
+        let call = self
+            .builder
+            .build_call(pop_fn, &[vec_v.into_pointer_value().into()], "vpop.ptr")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let slot_ptr = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("vec_pop_ptr".into()))?
+            .into_pointer_value();
+        let bt = self.llvm_basic(&elem_ty);
+        let loaded = self
+            .builder
+            .build_load(bt, slot_ptr, "vpop")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        // Ownership transfers out of the vector slot: zero the moved-out slot
+        // when it owns drop state so no later drop path can release it twice.
+        if self.needs_drop(&elem_ty) {
+            self.builder
+                .build_store(slot_ptr, self.zero_owned(&elem_ty))
+                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        }
+        if owned {
+            self.emit_drop(vec_v, &vec_ty)?;
+        }
+        Ok(loaded)
+    }
+
     fn emit_vget(&mut self, args: &[Expr]) -> Result<BasicValueEnum<'ctx>, CodegenError> {
         let vec_ty = Self::expr_ty(&args[0])?.clone();
         let Type::Vec { elem } = &vec_ty else {
             return Err(CodegenError::Internal("vget on non-Vec".into()));
         };
         let elem_ty = (**elem).clone();
+        if is_move_type(&elem_ty) {
+            return Err(CodegenError::Internal(
+                "vget cannot copy a move element (use vpop! or vget-ref)".into(),
+            ));
+        }
         let (vec_v, owned) = self.emit_place_arg(&args[0])?;
         let idx = self
             .emit_expr(&args[1])?
@@ -1766,9 +1812,10 @@ impl<'ctx> Codegen<'ctx> {
             .builder
             .build_load(bt, slot_ptr, "vget")
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-        // Refcounted elements (currently `str`) are returned with +1 ownership;
-        // retain before dropping a temporary Vec so the loaded value survives.
-        let result = if self.needs_drop(&elem_ty) && !is_move_type(&elem_ty) {
+        // Refcounted copy elements (`str`/`Rc`/`Weak`) are returned with +1
+        // ownership; retain before dropping a temporary Vec so the loaded value
+        // survives.
+        let result = if self.needs_drop(&elem_ty) {
             self.emit_retain(loaded, &elem_ty)?
         } else {
             loaded
@@ -1777,6 +1824,46 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_drop(vec_v, &vec_ty)?;
         }
         Ok(result)
+    }
+
+    /// `(vget-ref v i)` — pointer to element `i` of a local `Vec<Named>` without
+    /// copying, moving, or dropping the vector. Typeck gives the result its own
+    /// borrow token on `v`.
+    fn emit_vget_ref(&mut self, args: &[Expr]) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        let vec_ty = Self::expr_ty(&args[0])?.clone();
+        let Type::Vec { elem } = &vec_ty else {
+            return Err(CodegenError::Internal("vget-ref on non-Vec".into()));
+        };
+        if !matches!(elem.as_ref(), Type::Named(_)) {
+            return Err(CodegenError::Internal(
+                "vget-ref requires a Named element".into(),
+            ));
+        }
+        let (vec_v, owned) = self.emit_place_arg(&args[0])?;
+        if owned {
+            return Err(CodegenError::Internal(
+                "vget-ref requires a local Vec place".into(),
+            ));
+        }
+        let idx = self
+            .emit_expr(&args[1])?
+            .ok_or_else(|| CodegenError::Internal("vget-ref idx".into()))?
+            .into_int_value();
+        let f = self.fns["risp_vec_get_ptr"];
+        let call = self
+            .builder
+            .build_call(
+                f,
+                &[vec_v.into_pointer_value().into(), idx.into()],
+                "vgetref.ptr",
+            )
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let slot_ptr = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CodegenError::Internal("vec_get_ptr".into()))?
+            .into_pointer_value();
+        Ok(slot_ptr.into())
     }
 
     fn emit_vlen(
@@ -2746,7 +2833,9 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_vpush(args)?;
                 Ok(None)
             }
+            Lowering::VecPop => Ok(Some(self.emit_vpop(args)?)),
             Lowering::VecGet => Ok(Some(self.emit_vget(args)?)),
+            Lowering::VecGetRef => Ok(Some(self.emit_vget_ref(args)?)),
             Lowering::VecLen => Ok(Some(self.emit_vlen(args)?.into())),
             Lowering::RcNew => Ok(Some(self.emit_rc_of(&args[0])?)),
             Lowering::RcClone => Ok(Some(self.emit_rc_clone(&args[0])?)),

@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn risp_vec_new(elem_size: usize) -> *mut c_void;
     fn risp_vec_push_slot(v: *mut c_void) -> *mut c_void;
     fn risp_vec_get_ptr(v: *mut c_void, idx: i32) -> *mut c_void;
+    fn risp_vec_pop_ptr(v: *mut c_void) -> *mut c_void;
     fn risp_vec_len(v: *mut c_void) -> i32;
     fn risp_vec_free_raw(v: *mut c_void);
 
@@ -337,6 +338,7 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
         risp_vec_push_slot as *const () as usize,
     );
     map("risp_vec_get_ptr", risp_vec_get_ptr as *const () as usize);
+    map("risp_vec_pop_ptr", risp_vec_pop_ptr as *const () as usize);
     map("risp_vec_len", risp_vec_len as *const () as usize);
     map("risp_vec_free_raw", risp_vec_free_raw as *const () as usize);
 

@@ -1,0 +1,12 @@
+; vpush! can reallocate the buffer, so it is rejected while the Vec is borrowed.
+;;! error_at: 11:17
+;;! error_contains: cannot mutate "v" while it is borrowed
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (do
+        (vpush! v (Point 3 4))
+        (field r x)))))
