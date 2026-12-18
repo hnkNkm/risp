@@ -77,7 +77,7 @@ cargo test examples_match_expectations
 cargo test error_examples_match_diagnostics
 cargo test --bin risp              # inline unit tests only
 cargo clippy --all-targets
-cargo fmt                          # note: cargo fmt --check currently reports pre-existing diffs
+cargo fmt --check                  # formatting gate (must pass)
 ```
 
 Compiler CLI (direct binary or alias):
@@ -153,4 +153,4 @@ cargo risp repl
 - `tests/runtime_checks.rs` builds and runs small native programs to verify array bounds aborts, vector (`vget`) bounds aborts, division-by-zero and `INT_MIN / -1` overflow aborts, and that in-bounds/valid arithmetic and vector operations still work.
 - `tests/determinism.rs` runs `risp emit-llvm` repeatedly on examples exercising generics/strings/drop glue (including multiple droppable named types) and asserts byte-identical stdout.
 - To add e2e coverage, create a new `.rsp` directly under `examples/` (happy path, include `;;! stdout:` and/or `;;! exit:`) or `examples/errors/` (failure, include `;;! error_at:` and/or `;;! error_contains:`). Keep one feature per file, follow existing header/comment style, and avoid nested directories or files without headers when you expect the harness to run them. Error fixtures currently cover lexer/parser issues (including EOF and UTF-8 columns), type errors, ownership, FFI, modules, generics, traits, and macro errors.
-- There is no coverage threshold and no CI. Use `cargo test` for the full local check, or the targeted commands above while iterating. `cargo fmt --check` currently fails due to pre-existing formatting differences across the repository; do not mix unrelated reformatting into a change unless requested.
+- There is no coverage threshold and no CI. Use `cargo test` for the full local check, or the targeted commands above while iterating. `cargo fmt --check` is expected to pass cleanly; keep formatting changes scoped to the files you touch.

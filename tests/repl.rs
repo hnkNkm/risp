@@ -22,7 +22,11 @@ fn repl_piped_session() {
     }
 
     let out = child.wait_with_output().expect("wait");
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("; ok") && stdout.contains("42"),

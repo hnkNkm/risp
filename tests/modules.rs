@@ -91,7 +91,10 @@ fn imported_module_name_mismatch_points_to_imported_file() {
 fn imported_module_missing_dependency_points_to_importer_module() {
     let tmp = TempDir::new("nested-missing");
     let entry = tmp.write("main.rsp", "(import a)\n(defn main [] -> i32 0)\n");
-    tmp.write("a.rsp", "(module a)\n(import missing)\n(defn fa [] -> i32 1)\n");
+    tmp.write(
+        "a.rsp",
+        "(module a)\n(import missing)\n(defn fa [] -> i32 1)\n",
+    );
     let out = build(&tmp, &entry);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);

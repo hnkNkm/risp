@@ -31,7 +31,10 @@ pub enum Type {
     Str,
     Unit,
     /// Fixed-length array. Values are represented as pointers to stack storage.
-    Array { elem: Box<Type>, len: u32 },
+    Array {
+        elem: Box<Type>,
+        len: u32,
+    },
     /// User-defined struct or enum (by name).
     Named(String),
     /// Shared borrow of `T`. Written `&T` in Display; parse as `(Ref T)`.
@@ -40,7 +43,9 @@ pub enum Type {
     Box(Box<Type>),
     /// Dynamic vector. Written `(Vec T)`. Elements are copy scalars, refcounted
     /// `str`, or `Rc`/`Weak` wrapping a payload-safe inner type.
-    Vec { elem: Box<Type> },
+    Vec {
+        elem: Box<Type>,
+    },
     /// Shared ownership. Written `(Rc T)`.
     Rc(Box<Type>),
     /// Weak reference to an `Rc`. Written `(Weak T)`.
@@ -365,9 +370,15 @@ pub enum TopLevel {
     Impl(ImplBlock),
     DefMacro(MacroDef),
     /// `(module name)` — optional; file stem is used when absent. Stripped by resolve.
-    Module { name: String, span: Span },
+    Module {
+        name: String,
+        span: Span,
+    },
     /// `(import name)` — load `name.rsp` and merge prefixed items. Stripped by resolve.
-    Import { name: String, span: Span },
+    Import {
+        name: String,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]

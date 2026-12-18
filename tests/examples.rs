@@ -58,7 +58,9 @@ fn parse_expect(src: &str) -> Result<Expect, String> {
     let mut e = Expect::default();
     for line in src.lines() {
         let line = line.trim_start();
-        let Some(rest) = line.strip_prefix(";;!") else { continue };
+        let Some(rest) = line.strip_prefix(";;!") else {
+            continue;
+        };
         let rest = rest.trim();
         if let Some(v) = rest.strip_prefix("stdout:") {
             e.stdout.push(v.trim_start().to_string());
@@ -83,12 +85,19 @@ fn run_example(rsp: &Path, tmp: &Path) -> (String, i32) {
     let out = tmp.join(&stem);
 
     let status = Command::new(risp_bin())
-        .args([OsStr::new("build"), rsp.as_os_str(), OsStr::new("-o"), out.as_os_str()])
+        .args([
+            OsStr::new("build"),
+            rsp.as_os_str(),
+            OsStr::new("-o"),
+            out.as_os_str(),
+        ])
         .status()
         .expect("failed to spawn risp build");
     assert!(status.success(), "risp build failed for {}", rsp.display());
 
-    let output = Command::new(&out).output().expect("failed to run built binary");
+    let output = Command::new(&out)
+        .output()
+        .expect("failed to run built binary");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let code = output.status.code().unwrap_or(-1);
     (stdout, code)
@@ -169,7 +178,11 @@ fn examples_match_expectations() {
         }
     }
 
-    assert!(failures.is_empty(), "e2e failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "e2e failures:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[derive(Default, Debug)]
@@ -182,7 +195,9 @@ fn parse_err_expect(src: &str) -> Result<ErrExpect, String> {
     let mut e = ErrExpect::default();
     for line in src.lines() {
         let line = line.trim_start();
-        let Some(rest) = line.strip_prefix(";;!") else { continue };
+        let Some(rest) = line.strip_prefix(";;!") else {
+            continue;
+        };
         let rest = rest.trim();
         if let Some(v) = rest.strip_prefix("error_at:") {
             let v = v.trim();
@@ -210,7 +225,9 @@ fn parse_err_expect(src: &str) -> Result<ErrExpect, String> {
 
 #[test]
 fn error_examples_match_diagnostics() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("errors");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("errors");
     let tmp = TempDir::new("errors");
 
     let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
@@ -238,7 +255,12 @@ fn error_examples_match_diagnostics() {
         let stem = rsp.file_stem().unwrap().to_string_lossy().into_owned();
         let out = tmp.0.join(&stem);
         let output = Command::new(risp_bin())
-            .args([OsStr::new("build"), rsp.as_os_str(), OsStr::new("-o"), out.as_os_str()])
+            .args([
+                OsStr::new("build"),
+                rsp.as_os_str(),
+                OsStr::new("-o"),
+                out.as_os_str(),
+            ])
             .output()
             .expect("failed to spawn risp build");
 
@@ -276,11 +298,18 @@ fn error_examples_match_diagnostics() {
         }
     }
 
-    assert!(failures.is_empty(), "error-example failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "error-example failures:\n{}",
+        failures.join("\n")
+    );
 }
 
 fn indent(s: &str) -> String {
-    s.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
+    s.lines()
+        .map(|l| format!("    {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]

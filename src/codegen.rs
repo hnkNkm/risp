@@ -11,7 +11,9 @@ use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType};
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue};
+use inkwell::values::{
+    BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue,
+};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
@@ -158,7 +160,8 @@ impl<'ctx> Codegen<'ctx> {
         let arith_fail_ty = void_ty.fn_type(&[i32_ty.into()], false);
         self.fns.insert(
             "risp_arith_fail".into(),
-            self.module.add_function("risp_arith_fail", arith_fail_ty, None),
+            self.module
+                .add_function("risp_arith_fail", arith_fail_ty, None),
         );
         let f64_ty = self.context.f64_type();
         let f32_ty = self.context.f32_type();
@@ -189,7 +192,8 @@ impl<'ctx> Codegen<'ctx> {
         let from_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
             "risp_str_from_cstr".into(),
-            self.module.add_function("risp_str_from_cstr", from_ty, None),
+            self.module
+                .add_function("risp_str_from_cstr", from_ty, None),
         );
         let retain_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
@@ -199,7 +203,8 @@ impl<'ctx> Codegen<'ctx> {
         let release_ty = void_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
             "risp_str_release".into(),
-            self.module.add_function("risp_str_release", release_ty, None),
+            self.module
+                .add_function("risp_str_release", release_ty, None),
         );
         let concat_ty = i8ptr_ty.fn_type(&[i8ptr_ty.into(), i8ptr_ty.into()], false);
         self.fns.insert(
@@ -225,7 +230,8 @@ impl<'ctx> Codegen<'ctx> {
         let box_alloc_ty = i8ptr_ty.fn_type(&[i64_ty.into()], false);
         self.fns.insert(
             "risp_box_alloc".into(),
-            self.module.add_function("risp_box_alloc", box_alloc_ty, None),
+            self.module
+                .add_function("risp_box_alloc", box_alloc_ty, None),
         );
         let box_free_ty = void_ty.fn_type(&[i8ptr_ty.into()], false);
         self.fns.insert(
@@ -290,7 +296,8 @@ impl<'ctx> Codegen<'ctx> {
         );
         self.fns.insert(
             "risp_weak_upgrade".into(),
-            self.module.add_function("risp_weak_upgrade", retain_ty, None),
+            self.module
+                .add_function("risp_weak_upgrade", retain_ty, None),
         );
         self.fns.insert(
             "risp_weak_release".into(),
@@ -310,7 +317,8 @@ impl<'ctx> Codegen<'ctx> {
                     let fn_ty = self.fn_type_for_decl(&params, &f.ret, false);
                     let fv = self.module.add_function(&f.name, fn_ty, None);
                     self.fns.insert(f.name.clone(), fv);
-                    self.fn_types.insert(f.name.clone(), (params, f.ret.clone()));
+                    self.fn_types
+                        .insert(f.name.clone(), (params, f.ret.clone()));
                 }
                 TopLevel::Extern(e) => {
                     let params: Vec<Type> = e.params.iter().map(|p| p.ty.clone()).collect();
@@ -327,8 +335,7 @@ impl<'ctx> Codegen<'ctx> {
                         let fn_ty = self.fn_type_for_decl(&params, &m.ret, false);
                         let fv = self.module.add_function(&mangled, fn_ty, None);
                         self.fns.insert(mangled.clone(), fv);
-                        self.fn_types
-                            .insert(mangled, (params, m.ret.clone()));
+                        self.fn_types.insert(mangled, (params, m.ret.clone()));
                     }
                 }
                 _ => {}
@@ -409,11 +416,8 @@ impl<'ctx> Codegen<'ctx> {
 
     fn llvm_struct_ty(&self, name: &str) -> StructType<'ctx> {
         let sdef = &self.structs[name];
-        let fields: Vec<BasicTypeEnum> = sdef
-            .fields
-            .iter()
-            .map(|f| self.llvm_basic(&f.ty))
-            .collect();
+        let fields: Vec<BasicTypeEnum> =
+            sdef.fields.iter().map(|f| self.llvm_basic(&f.ty)).collect();
         self.context.struct_type(&fields, false)
     }
 
@@ -700,7 +704,12 @@ impl<'ctx> Codegen<'ctx> {
         Ok(())
     }
 
-    fn create_entry_alloca(&self, fv: FunctionValue<'ctx>, name: &str, ty: &Type) -> PointerValue<'ctx> {
+    fn create_entry_alloca(
+        &self,
+        fv: FunctionValue<'ctx>,
+        name: &str,
+        ty: &Type,
+    ) -> PointerValue<'ctx> {
         let entry = fv.get_first_basic_block().unwrap();
         let tmp_builder = self.context.create_builder();
         match entry.get_first_instruction() {
@@ -853,11 +862,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    fn emit_drop_vec(
-        &self,
-        p: PointerValue<'ctx>,
-        elem_ty: &Type,
-    ) -> Result<(), CodegenError> {
+    fn emit_drop_vec(&self, p: PointerValue<'ctx>, elem_ty: &Type) -> Result<(), CodegenError> {
         if self.needs_drop(elem_ty) {
             let fv = self
                 .builder
@@ -959,11 +964,7 @@ impl<'ctx> Codegen<'ctx> {
         Ok(())
     }
 
-    fn emit_drop_rc(
-        &self,
-        p: PointerValue<'ctx>,
-        inner: &Type,
-    ) -> Result<(), CodegenError> {
+    fn emit_drop_rc(&self, p: PointerValue<'ctx>, inner: &Type) -> Result<(), CodegenError> {
         let fv = self
             .builder
             .get_insert_block()
@@ -1025,11 +1026,7 @@ impl<'ctx> Codegen<'ctx> {
         Ok(())
     }
 
-    fn emit_drop_box(
-        &self,
-        p: PointerValue<'ctx>,
-        inner: &Type,
-    ) -> Result<(), CodegenError> {
+    fn emit_drop_box(&self, p: PointerValue<'ctx>, inner: &Type) -> Result<(), CodegenError> {
         let fv = self
             .builder
             .get_insert_block()
@@ -1325,11 +1322,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Drop an owned local slot and zero it so later re-entry is a no-op.
-    fn drop_local_and_zero(
-        &self,
-        slot: &LocalSlot<'ctx>,
-        label: &str,
-    ) -> Result<(), CodegenError> {
+    fn drop_local_and_zero(&self, slot: &LocalSlot<'ctx>, label: &str) -> Result<(), CodegenError> {
         if !self.needs_drop(&slot.ty) {
             return Ok(());
         }
@@ -1404,13 +1397,17 @@ impl<'ctx> Codegen<'ctx> {
         Ok(())
     }
 
-    fn rt_str_from_cstr(&self, cstr: PointerValue<'ctx>) -> Result<PointerValue<'ctx>, CodegenError> {
+    fn rt_str_from_cstr(
+        &self,
+        cstr: PointerValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>, CodegenError> {
         self.rt_call_ptr1("risp_str_from_cstr", cstr)
     }
 
     fn expr_ty(e: &Expr) -> Result<&Type, CodegenError> {
-        e.ty.as_ref()
-            .ok_or_else(|| CodegenError::Internal("expression missing type info (typeck not run?)".into()))
+        e.ty.as_ref().ok_or_else(|| {
+            CodegenError::Internal("expression missing type info (typeck not run?)".into())
+        })
     }
 
     fn emit_expr(&mut self, e: &Expr) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
@@ -1449,9 +1446,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else if let Some((cty, v)) = self.consts.get(name).cloned() {
                     if cty == Type::Str {
                         // Const holds a static cstr; build an owned Rc string.
-                        Ok(Some(
-                            self.rt_str_from_cstr(v.into_pointer_value())?.into(),
-                        ))
+                        Ok(Some(self.rt_str_from_cstr(v.into_pointer_value())?.into()))
                     } else {
                         Ok(Some(v))
                     }
@@ -1459,12 +1454,21 @@ impl<'ctx> Codegen<'ctx> {
                     Err(CodegenError::Internal(format!("unresolved var {name}")))
                 }
             }
-            ExprKind::If { cond, then_branch, else_branch } => {
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
                 let cv = self
                     .emit_expr(cond)?
                     .ok_or_else(|| CodegenError::Internal("if cond".into()))?
                     .into_int_value();
-                let fv = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let fv = self
+                    .builder
+                    .get_insert_block()
+                    .unwrap()
+                    .get_parent()
+                    .unwrap();
                 let then_bb = self.context.append_basic_block(fv, "then");
                 let else_bb = self.context.append_basic_block(fv, "else");
                 let merge_bb = self.context.append_basic_block(fv, "ifcont");
@@ -1520,7 +1524,12 @@ impl<'ctx> Codegen<'ctx> {
                 Ok(Some(phi.as_basic_value()))
             }
             ExprKind::Let { bindings, body } => {
-                let fv = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let fv = self
+                    .builder
+                    .get_insert_block()
+                    .unwrap()
+                    .get_parent()
+                    .unwrap();
                 let stack_len = self.local_stack.len();
                 let mut prev: Vec<(String, Option<LocalSlot<'ctx>>)> = Vec::new();
                 for b in bindings {
@@ -1631,9 +1640,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             ExprKind::BoxOf { expr } => Ok(Some(self.emit_box_of(expr)?)),
             ExprKind::VecNew { elem_ty } => Ok(Some(self.emit_vec_new(elem_ty)?)),
-            ExprKind::Field { base, field } => {
-                Ok(Some(self.emit_field(base, field, mode)?))
-            }
+            ExprKind::Field { base, field } => Ok(Some(self.emit_field(base, field, mode)?)),
             ExprKind::Match { scrutinee, arms } => self.emit_match(scrutinee, arms, &ty),
             ExprKind::Call { callee, args } => self.emit_call(callee, args, &ty),
         }
@@ -1657,10 +1664,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Return a pointer to the storage of a place expression (local `Var` or
     /// `Field` projection rooted at a local or `Ref`) without moving, zeroing,
     /// or dropping it. Returns `None` for rvalues/temporaries.
-    fn emit_place_ptr(
-        &mut self,
-        e: &Expr,
-    ) -> Result<Option<PointerValue<'ctx>>, CodegenError> {
+    fn emit_place_ptr(&mut self, e: &Expr) -> Result<Option<PointerValue<'ctx>>, CodegenError> {
         match &e.kind {
             ExprKind::Var(name) => Ok(self.locals.get(name).map(|slot| slot.ptr)),
             ExprKind::Field { base, field } => self.emit_field_ptr(base, field),
@@ -1714,10 +1718,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Emit a place load for `e` when it is a local/field place; otherwise a
     /// consuming temp. Returns `(value, owned_temp)` — caller must drop when
     /// `owned_temp`.
-    fn emit_place_arg(
-        &mut self,
-        e: &Expr,
-    ) -> Result<(BasicValueEnum<'ctx>, bool), CodegenError> {
+    fn emit_place_arg(&mut self, e: &Expr) -> Result<(BasicValueEnum<'ctx>, bool), CodegenError> {
         if let Some(ptr) = self.emit_place_ptr(e)? {
             let ty = Self::expr_ty(e)?.clone();
             if matches!(ty, Type::Array { .. }) {
@@ -1947,10 +1948,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// `(borrow x)` — pointer to a local alloca (must be a `Var` place).
-    fn emit_borrow(
-        &self,
-        place: &Expr,
-    ) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+    fn emit_borrow(&self, place: &Expr) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
         let ExprKind::Var(name) = &place.kind else {
             return Err(CodegenError::Internal(
                 "borrow requires a local variable place".into(),
@@ -2111,11 +2109,7 @@ impl<'ctx> Codegen<'ctx> {
                     .build_int_z_extend(bits32, i64_ty, "f32zext")
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?)
             }
-            Type::Str
-            | Type::Box(_)
-            | Type::Vec { .. }
-            | Type::Rc(_)
-            | Type::Weak(_) => Ok(self
+            Type::Str | Type::Box(_) | Type::Vec { .. } | Type::Rc(_) | Type::Weak(_) => Ok(self
                 .builder
                 .build_ptr_to_int(v.into_pointer_value(), i64_ty, "ptrpayload")
                 .map_err(|e| CodegenError::Llvm(e.to_string()))?),
@@ -2156,11 +2150,7 @@ impl<'ctx> Codegen<'ctx> {
                     .build_bit_cast(lo, self.context.f32_type(), "f32")
                     .map_err(|e| CodegenError::Llvm(e.to_string()))?)
             }
-            Type::Str
-            | Type::Box(_)
-            | Type::Vec { .. }
-            | Type::Rc(_)
-            | Type::Weak(_) => {
+            Type::Str | Type::Box(_) | Type::Vec { .. } | Type::Rc(_) | Type::Weak(_) => {
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 Ok(self
                     .builder
@@ -2196,7 +2186,12 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| CodegenError::Llvm(e.to_string()))?
             .into_int_value();
 
-        let fv = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fv = self
+            .builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap();
         let merge_bb = self.context.append_basic_block(fv, "match.end");
         let else_bb = self.context.append_basic_block(fv, "match.unreachable");
 
@@ -2315,11 +2310,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Bind a `let` local. Arrays keep the pointer from the initializer (no copy).
-    fn bind_local(
-        &mut self,
-        fv: FunctionValue<'ctx>,
-        b: &Binding,
-    ) -> Result<(), CodegenError> {
+    fn bind_local(&mut self, fv: FunctionValue<'ctx>, b: &Binding) -> Result<(), CodegenError> {
         let v = self
             .emit_expr(&b.value)?
             .ok_or_else(|| CodegenError::Internal("let value".into()))?;
@@ -2626,7 +2617,9 @@ impl<'ctx> Codegen<'ctx> {
             (Type::F32, Type::I64) => self.rt_call1("risp_f32_to_i64", v),
             (Type::F64, Type::I32) => self.rt_call1("risp_f64_to_i32", v),
             (Type::F64, Type::I64) => self.rt_call1("risp_f64_to_i64", v),
-            _ => Err(CodegenError::Internal(format!("unsupported cast {from} -> {to}"))),
+            _ => Err(CodegenError::Internal(format!(
+                "unsupported cast {from} -> {to}"
+            ))),
         }
     }
 
@@ -2645,9 +2638,7 @@ impl<'ctx> Codegen<'ctx> {
             return self.emit_builtin_call(callee, builtin, args, ret_ty);
         }
         match callee {
-            _ if self.structs.contains_key(callee) => {
-                Ok(Some(self.emit_struct_lit(callee, args)?))
-            }
+            _ if self.structs.contains_key(callee) => Ok(Some(self.emit_struct_lit(callee, args)?)),
             _ if self.variants.contains_key(callee) => {
                 let info = self.variants[callee].clone();
                 Ok(Some(self.emit_variant_lit(&info, args)?))
@@ -2800,7 +2791,12 @@ impl<'ctx> Codegen<'ctx> {
             .emit_expr(&args[0])?
             .ok_or_else(|| CodegenError::Internal("and lhs".into()))?
             .into_int_value();
-        let fv = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fv = self
+            .builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap();
         let rhs_bb = self.context.append_basic_block(fv, "and.rhs");
         let merge_bb = self.context.append_basic_block(fv, "and.end");
         let entry_bb = self.builder.get_insert_block().unwrap();
@@ -2839,7 +2835,12 @@ impl<'ctx> Codegen<'ctx> {
             .emit_expr(&args[0])?
             .ok_or_else(|| CodegenError::Internal("or lhs".into()))?
             .into_int_value();
-        let fv = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fv = self
+            .builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap();
         let rhs_bb = self.context.append_basic_block(fv, "or.rhs");
         let merge_bb = self.context.append_basic_block(fv, "or.end");
         let entry_bb = self.builder.get_insert_block().unwrap();
@@ -3236,7 +3237,11 @@ impl<'ctx> Codegen<'ctx> {
         global.as_pointer_value()
     }
 
-    fn const_eval(&mut self, e: &Expr, expected: &Type) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+    fn const_eval(
+        &mut self,
+        e: &Expr,
+        expected: &Type,
+    ) -> Result<BasicValueEnum<'ctx>, CodegenError> {
         // For MVP: only literals as const initializers.
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.emit_lit(l, expected)),
@@ -3326,14 +3331,10 @@ mod tests {
         };
         let ref_i32 = Type::Ref(Box::new(Type::I32));
         assert!(cg.signature_contains_ref(&[param(ref_i32.clone())], &Type::I32));
-        assert!(cg.signature_contains_ref(
-            &[param(Type::Box(Box::new(ref_i32.clone())))],
-            &Type::I32
-        ));
-        assert!(cg.signature_contains_ref(
-            &[],
-            &Type::Rc(Box::new(ref_i32.clone()))
-        ));
+        assert!(
+            cg.signature_contains_ref(&[param(Type::Box(Box::new(ref_i32.clone())))], &Type::I32)
+        );
+        assert!(cg.signature_contains_ref(&[], &Type::Rc(Box::new(ref_i32.clone()))));
         assert!(cg.signature_contains_ref(
             &[],
             &Type::Array {

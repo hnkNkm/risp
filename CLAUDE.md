@@ -27,7 +27,7 @@ cargo risp emit-ast examples/hello.rsp       # AST dump
 cargo risp repl                              # JIT REPL
 ```
 
-lint / format: `cargo clippy` / `cargo fmt`。
+lint / format: `cargo clippy` / `cargo fmt --check`（既定 rustfmt で整形）。
 
 ## アーキテクチャ
 

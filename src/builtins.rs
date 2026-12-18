@@ -321,8 +321,7 @@ pub const SPECIAL_FORMS: &[&str] = &[
 
 /// Type keywords and type-constructor heads recognized by the parser.
 pub const TYPE_KEYWORDS: &[&str] = &[
-    "i32", "i64", "f32", "f64", "bool", "str", "unit", "Array", "Vec", "Box", "Rc", "Weak",
-    "Ref",
+    "i32", "i64", "f32", "f64", "bool", "str", "unit", "Array", "Vec", "Box", "Rc", "Weak", "Ref",
 ];
 
 pub fn lookup(name: &str) -> Option<&'static Builtin> {

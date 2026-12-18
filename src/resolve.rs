@@ -143,7 +143,11 @@ fn wrap_in_module(file: &str, src: &str, err: ResolveError) -> ResolveError {
 
 /// Resolve imports in `prog` (entry file at `entry_path` with source `_entry_src`).
 /// Strips `(module …)` / `(import …)` and merges imported items (name-prefixed).
-pub fn resolve(prog: &mut Program, entry_path: &Path, _entry_src: &str) -> Result<(), ResolveError> {
+pub fn resolve(
+    prog: &mut Program,
+    entry_path: &Path,
+    _entry_src: &str,
+) -> Result<(), ResolveError> {
     let entry_dir = entry_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -249,8 +253,8 @@ impl<'a> Resolver<'a> {
             err,
         })?;
         let stem = key.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-        let split = split_module(parsed.items, stem, true)
-            .map_err(|e| wrap_in_module(&file, &src, e))?;
+        let split =
+            split_module(parsed.items, stem, true).map_err(|e| wrap_in_module(&file, &src, e))?;
         if split.name != name {
             let span = split.decl_span.unwrap_or(at);
             return Err(wrap_in_module(
@@ -542,13 +546,7 @@ fn rename_type_with_params(
             rename_type_with_params(inner, mod_name, globals, type_params)
         }
         Type::Vec { elem } => rename_type_with_params(elem, mod_name, globals, type_params),
-        Type::I32
-        | Type::I64
-        | Type::F32
-        | Type::F64
-        | Type::Bool
-        | Type::Str
-        | Type::Unit => {}
+        Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit => {}
     }
 }
 
@@ -702,7 +700,11 @@ mod tests {
     fn rejects_invalid_import_and_module_names() {
         let tmp = TempDir::new("invalid-names");
         for (file, src, bad_name) in [
-            ("import.rsp", "(import a/b)\n(defn main [] -> i32 0)\n", "a/b"),
+            (
+                "import.rsp",
+                "(import a/b)\n(defn main [] -> i32 0)\n",
+                "a/b",
+            ),
             (
                 "import_abs.rsp",
                 "(import /abs)\n(defn main [] -> i32 0)\n",
@@ -766,10 +768,7 @@ mod tests {
     #[test]
     fn cycle_detection_still_works_by_canonical_path() {
         let tmp = TempDir::new("cycle");
-        let entry = tmp.write(
-            "main.rsp",
-            "(import a)\n(defn main [] -> i32 0)\n",
-        );
+        let entry = tmp.write("main.rsp", "(import a)\n(defn main [] -> i32 0)\n");
         tmp.write("a.rsp", "(module a)\n(import b)\n(defn fa [] -> i32 1)\n");
         tmp.write("b.rsp", "(module b)\n(import a)\n(defn fb [] -> i32 2)\n");
 
@@ -844,7 +843,10 @@ mod tests {
     fn nested_import_error_renders_nearest_module() {
         let tmp = TempDir::new("nested-origin");
         let entry = tmp.write("main.rsp", "(import a)\n(defn main [] -> i32 0)\n");
-        tmp.write("a.rsp", "(module a)\n(import missing)\n(defn fa [] -> i32 1)\n");
+        tmp.write(
+            "a.rsp",
+            "(module a)\n(import missing)\n(defn fa [] -> i32 1)\n",
+        );
 
         let err = resolve_src(&entry).unwrap_err();
         let entry_src = "(import a)\n(defn main [] -> i32 0)\n";

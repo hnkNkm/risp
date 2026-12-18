@@ -91,52 +91,85 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, LexError> {
 
         match c {
             '(' => {
-                out.push(Spanned { tok: Token::LParen, span: Span::new(start, start + 1) });
+                out.push(Spanned {
+                    tok: Token::LParen,
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ')' => {
-                out.push(Spanned { tok: Token::RParen, span: Span::new(start, start + 1) });
+                out.push(Spanned {
+                    tok: Token::RParen,
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             '[' => {
-                out.push(Spanned { tok: Token::LBracket, span: Span::new(start, start + 1) });
+                out.push(Spanned {
+                    tok: Token::LBracket,
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ']' => {
-                out.push(Spanned { tok: Token::RBracket, span: Span::new(start, start + 1) });
+                out.push(Spanned {
+                    tok: Token::RBracket,
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ':' => {
-                out.push(Spanned { tok: Token::Colon, span: Span::new(start, start + 1) });
+                out.push(Spanned {
+                    tok: Token::Colon,
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             ',' => {
-                out.push(Spanned { tok: Token::Comma, span: Span::new(start, start + 1) });
+                out.push(Spanned {
+                    tok: Token::Comma,
+                    span: Span::new(start, start + 1),
+                });
                 i += 1;
             }
             '"' => {
                 let (s, end) = lex_string(src, i)?;
-                out.push(Spanned { tok: Token::Str(s), span: Span::new(start, end) });
+                out.push(Spanned {
+                    tok: Token::Str(s),
+                    span: Span::new(start, end),
+                });
                 i = end;
             }
             // '-' could be arrow, negative number, or identifier-start
             '-' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
-                out.push(Spanned { tok: Token::Arrow, span: Span::new(start, start + 2) });
+                out.push(Spanned {
+                    tok: Token::Arrow,
+                    span: Span::new(start, start + 2),
+                });
                 i += 2;
             }
             '-' if i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit() => {
                 let (tok, end) = lex_number(bytes, i)?;
-                out.push(Spanned { tok, span: Span::new(start, end) });
+                out.push(Spanned {
+                    tok,
+                    span: Span::new(start, end),
+                });
                 i = end;
             }
             c if c.is_ascii_digit() => {
                 let (tok, end) = lex_number(bytes, i)?;
-                out.push(Spanned { tok, span: Span::new(start, end) });
+                out.push(Spanned {
+                    tok,
+                    span: Span::new(start, end),
+                });
                 i = end;
             }
             c if is_ident_start(c) => {
                 let (tok, end) = lex_ident(bytes, i);
-                out.push(Spanned { tok, span: Span::new(start, end) });
+                out.push(Spanned {
+                    tok,
+                    span: Span::new(start, end),
+                });
                 i = end;
             }
             _ => return Err(LexError::UnexpectedChar(c, i)),
@@ -183,7 +216,11 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(Token, usize), LexError> {
         i += 1;
     }
     let mut had_frac = false;
-    if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit() {
+    if i < bytes.len()
+        && bytes[i] == b'.'
+        && i + 1 < bytes.len()
+        && (bytes[i + 1] as char).is_ascii_digit()
+    {
         had_frac = true;
         i += 1;
         while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
@@ -236,10 +273,14 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(Token, usize), LexError> {
     let raw = std::str::from_utf8(&bytes[start..num_end]).unwrap();
 
     if had_frac {
-        let v: f64 = raw.parse().map_err(|_| LexError::InvalidNumber(raw.to_string(), start))?;
+        let v: f64 = raw
+            .parse()
+            .map_err(|_| LexError::InvalidNumber(raw.to_string(), start))?;
         Ok((Token::Float(v, suffix_float), i))
     } else {
-        let v: i64 = raw.parse().map_err(|_| LexError::InvalidNumber(raw.to_string(), start))?;
+        let v: i64 = raw
+            .parse()
+            .map_err(|_| LexError::InvalidNumber(raw.to_string(), start))?;
         Ok((Token::Int(v, suffix_int), i))
     }
 }
@@ -305,7 +346,10 @@ mod tests {
         assert!(matches!(toks[1].tok, Token::Int(-7, None)));
         assert!(matches!(toks[2].tok, Token::Float(_, None)));
         assert!(matches!(toks[3].tok, Token::Int(2, Some(IntSuffix::I64))));
-        assert!(matches!(toks[4].tok, Token::Float(_, Some(FloatSuffix::F32))));
+        assert!(matches!(
+            toks[4].tok,
+            Token::Float(_, Some(FloatSuffix::F32))
+        ));
     }
 
     #[test]
@@ -416,8 +460,14 @@ mod tests {
     #[test]
     fn matched_suffixes_still_lex() {
         let toks = lex("7.0f64 9.5f32 12i64 -3i32").unwrap();
-        assert!(matches!(toks[0].tok, Token::Float(_, Some(FloatSuffix::F64))));
-        assert!(matches!(toks[1].tok, Token::Float(_, Some(FloatSuffix::F32))));
+        assert!(matches!(
+            toks[0].tok,
+            Token::Float(_, Some(FloatSuffix::F64))
+        ));
+        assert!(matches!(
+            toks[1].tok,
+            Token::Float(_, Some(FloatSuffix::F32))
+        ));
         assert!(matches!(toks[2].tok, Token::Int(12, Some(IntSuffix::I64))));
         assert!(matches!(toks[3].tok, Token::Int(-3, Some(IntSuffix::I32))));
     }

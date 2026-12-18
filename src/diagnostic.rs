@@ -15,10 +15,16 @@ pub struct Loc {
 
 impl Loc {
     pub fn point(byte: usize) -> Self {
-        Self { start: byte, end: byte + 1 }
+        Self {
+            start: byte,
+            end: byte + 1,
+        }
     }
     pub fn from_span(s: Span) -> Self {
-        Self { start: s.start, end: s.end.max(s.start + 1) }
+        Self {
+            start: s.start,
+            end: s.end.max(s.start + 1),
+        }
     }
     /// Location at the end of `src`, with the caret on the last source line.
     /// Used for `UnexpectedEof`, which has no byte offset.
@@ -156,7 +162,12 @@ mod tests {
             "byte-based columns would differ on this source"
         );
 
-        let out = render("t.rsp", src, Loc::point(off), "undefined variable \"missing\"");
+        let out = render(
+            "t.rsp",
+            src,
+            Loc::point(off),
+            "undefined variable \"missing\"",
+        );
         assert!(out.contains(&format!("t.rsp:1:{expected_col}")), "{out}");
         assert_eq!(
             caret_part(&out),
@@ -184,7 +195,12 @@ mod tests {
         assert_eq!(caret_part(&out), "        ^", "{out}");
 
         let no_newline = "abc";
-        let out = render("x", no_newline, Loc::eof(no_newline), "unexpected end of input");
+        let out = render(
+            "x",
+            no_newline,
+            Loc::eof(no_newline),
+            "unexpected end of input",
+        );
         assert!(out.contains("x:1:4"), "{out}");
         assert_eq!(caret_part(&out), "   ^", "{out}");
     }
