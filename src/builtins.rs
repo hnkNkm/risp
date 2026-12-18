@@ -316,7 +316,7 @@ pub const BUILTINS: &[Builtin] = &[
 pub const SPECIAL_FORMS: &[&str] = &[
     "if", "let", "do", "as", "set!", "while", "loop", "break", "array", "box", "vec", "field",
     "match", "defn", "def", "struct", "enum", "extern", "trait", "impl", "defmacro", "module",
-    "import",
+    "import", "reexport",
 ];
 
 /// Type keywords and type-constructor heads recognized by the parser.
@@ -400,7 +400,7 @@ mod tests {
         for form in [
             "if", "let", "do", "as", "set!", "while", "loop", "break", "array", "box", "vec",
             "field", "match", "defn", "def", "struct", "enum", "extern", "trait", "impl",
-            "defmacro", "module", "import",
+            "defmacro", "module", "import", "reexport",
         ] {
             assert!(is_special_form(form), "{form} should be a special form");
         }

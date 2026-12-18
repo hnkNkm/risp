@@ -1,4 +1,4 @@
-//! Module resolution for `(module …)` / `(import …)`.
+//! Module resolution for `(module …)` / `(import …)` / `(reexport …)`.
 //!
 //! Pipeline position: parse → **resolve** → macroexpand → typeck → codegen.
 //!
@@ -9,10 +9,14 @@
 //!   (`-I/--include` followed by `RISP_PATH`).
 //! - Imported globals are prefixed with `mod/` (e.g. `add` → `math/add`) and
 //!   merged into the entry program. Import cycles are rejected.
+//! - `(reexport mod)`, `(reexport mod/item)`, and `(reexport mod/item as alias)`
+//!   add resolve-time aliases from `current/alias` (bare in the entry/REPL) to
+//!   the canonical `origmod/item`; canonical definitions are never duplicated.
 
 use crate::ast::*;
+use crate::builtins;
 use crate::parser::{self, FrontendError};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,6 +57,36 @@ pub enum ResolveError {
         msg: String,
         span: Span,
     },
+    #[error(
+        "invalid re-export target {target:?}: expected `mod` or `mod/item` with exactly one `/` and non-empty segments"
+    )]
+    InvalidReexportTarget { target: String, span: Span },
+    #[error(
+        "module alias re-export `(reexport {module} as {alias})` is not supported: namespaces are flat (no `{alias}/item`); re-export items individually"
+    )]
+    UnsupportedModuleAlias {
+        module: String,
+        alias: String,
+        span: Span,
+    },
+    #[error("invalid re-export alias {name:?}: alias must be a single identifier without `/`")]
+    InvalidReexportAlias { name: String, span: Span },
+    #[error("re-export alias {name:?} is reserved and cannot be used as a definition")]
+    ReservedReexportAlias { name: String, span: Span },
+    #[error("module `{module}` has no exported item `{item}`")]
+    UnknownReexportItem {
+        module: String,
+        item: String,
+        span: Span,
+    },
+    #[error("re-export alias `{name}` collides with {existing}")]
+    ReexportCollision {
+        name: String,
+        existing: &'static str,
+        span: Span,
+    },
+    #[error("module `{name}` exports were not available for re-export")]
+    ReexportUnavailable { name: String, span: Span },
     /// A resolve error whose span belongs to an imported module's source.
     #[error("{inner}")]
     InModule {
@@ -78,7 +112,14 @@ impl ResolveError {
             | ResolveError::NameMismatch { span: s, .. }
             | ResolveError::ModuleNameCollision { span: s, .. }
             | ResolveError::NotFound { span: s, .. }
-            | ResolveError::Io { span: s, .. } => Some(*s),
+            | ResolveError::Io { span: s, .. }
+            | ResolveError::InvalidReexportTarget { span: s, .. }
+            | ResolveError::UnsupportedModuleAlias { span: s, .. }
+            | ResolveError::InvalidReexportAlias { span: s, .. }
+            | ResolveError::ReservedReexportAlias { span: s, .. }
+            | ResolveError::UnknownReexportItem { span: s, .. }
+            | ResolveError::ReexportCollision { span: s, .. }
+            | ResolveError::ReexportUnavailable { span: s, .. } => Some(*s),
             ResolveError::Cycle(_)
             | ResolveError::InModule { .. }
             | ResolveError::Frontend { .. } => None,
@@ -170,8 +211,9 @@ pub fn build_include_dirs(cli_dirs: &[PathBuf]) -> Vec<PathBuf> {
     combine_include_dirs(cli_dirs, risp_path.as_deref())
 }
 
-/// Resolve imports in `prog` (entry file at `entry_path` with source `_entry_src`).
-/// Strips `(module …)` / `(import …)` and merges imported items (name-prefixed).
+/// Resolve imports and re-exports in `prog` (entry file at `entry_path` with
+/// source `_entry_src`). Strips `(module …)` / `(import …)` / `(reexport …)`
+/// and merges imported items (name-prefixed); re-exports become aliases.
 pub fn resolve_with_options(
     prog: &mut Program,
     entry_path: &Path,
@@ -195,24 +237,43 @@ pub fn resolve_with_options(
     for (imp, span) in &split.imports {
         resolver.load_module(imp, &entry_dir, *span, &mut merged)?;
     }
-
+    let own_globals = collect_globals(&split.items);
+    let base = base_exports(None, &split.items);
+    resolver.apply_reexports(
+        &split.reexports,
+        ReexportScope::entry(&split.name),
+        &entry_dir,
+        &own_globals,
+        base,
+        &mut merged,
+    )?;
+    let entry_start = merged.len();
     merged.append(&mut split.items);
+    apply_alias_rewrites(&resolver, &mut merged, entry_start);
     prog.items = merged;
     Ok(())
 }
 
-/// REPL: strip `(module …)` and resolve `(import …)` from the current directory
-/// plus configured include dirs.
+/// REPL: strip `(module …)` and resolve `(import …)` / `(reexport …)` from the
+/// current directory plus configured include dirs.
 pub fn prepare_repl(prog: &mut Program, options: &ResolveOptions) -> Result<(), ResolveError> {
     let entry_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let entry_path = entry_dir.join("<repl>");
     let mut imports = Vec::new();
+    let mut reexports = Vec::new();
     let mut kept = Vec::with_capacity(prog.items.len());
     for it in prog.items.drain(..) {
         match it {
             TopLevel::Import { name, span } => {
                 validate_module_name(&name, span)?;
                 imports.push((name, span));
+            }
+            TopLevel::Reexport {
+                target,
+                alias,
+                span,
+            } => {
+                reexports.push(parse_reexport_decl(&target, alias, span)?);
             }
             TopLevel::Module { .. } => {}
             other => kept.push(other),
@@ -224,8 +285,19 @@ pub fn prepare_repl(prog: &mut Program, options: &ResolveOptions) -> Result<(), 
     for (name, span) in &imports {
         resolver.load_module(name, &entry_dir, *span, &mut merged)?;
     }
-
+    let own_globals = collect_globals(&kept);
+    let base = base_exports(None, &kept);
+    resolver.apply_reexports(
+        &reexports,
+        ReexportScope::entry("<repl>"),
+        &entry_dir,
+        &own_globals,
+        base,
+        &mut merged,
+    )?;
+    let entry_start = merged.len();
     merged.append(&mut kept);
+    apply_alias_rewrites(&resolver, &mut merged, entry_start);
     prog.items = merged;
     Ok(())
 }
@@ -240,6 +312,11 @@ struct Resolver<'a> {
     stack: Vec<(String, PathBuf)>,
     /// Module name -> canonical path seen in this compilation.
     names: HashMap<String, PathBuf>,
+    /// Module name -> (exported short name -> canonical full name).
+    exports: HashMap<String, BTreeMap<String, String>>,
+    /// Alias full name -> canonical full name. Module aliases are qualified
+    /// (`mod/alias`); entry/REPL aliases are bare.
+    aliases: BTreeMap<String, String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -259,6 +336,8 @@ impl<'a> Resolver<'a> {
             // Entry module on the stack so importing it again is a cycle.
             stack: vec![(entry_name.to_string(), entry_key)],
             names,
+            exports: HashMap::new(),
+            aliases: BTreeMap::new(),
         }
     }
 
@@ -337,10 +416,100 @@ impl<'a> Resolver<'a> {
             self.load_module(imp, parent, *span, merged)
                 .map_err(|e| wrap_in_module(&file, &src, e))?;
         }
-        merged.extend(prefix_items(&declared, split.items));
+        let own_globals = collect_globals(&split.items);
+        let base = base_exports(Some(&declared), &split.items);
+        let exports = self
+            .apply_reexports(
+                &split.reexports,
+                ReexportScope::module(&declared),
+                parent,
+                &own_globals,
+                base,
+                merged,
+            )
+            .map_err(|e| wrap_in_module(&file, &src, e))?;
+        self.exports.insert(declared.clone(), exports.clone());
+        let globals: HashSet<String> = exports.keys().cloned().collect();
+        merged.extend(prefix_items_with_globals(&declared, split.items, &globals));
         self.loaded.insert(key);
         self.stack.pop();
         Ok(())
+    }
+
+    /// Resolve re-export forms for one module (or the entry/REPL) into aliases.
+    /// `namespace_prefix` is `Some(module_name)` for imported modules and `None`
+    /// for the entry/REPL, whose re-exported names are bare.
+    fn apply_reexports(
+        &mut self,
+        reexports: &[ReexportDecl],
+        scope: ReexportScope,
+        from_dir: &Path,
+        own_globals: &HashSet<String>,
+        mut exports: BTreeMap<String, String>,
+        merged: &mut Vec<TopLevel>,
+    ) -> Result<BTreeMap<String, String>, ResolveError> {
+        let mut reexported_names: HashSet<String> = HashSet::new();
+        for decl in reexports {
+            let (module, item) = match &decl.target {
+                ReexportTarget::Module(module) => (module.clone(), None),
+                ReexportTarget::Item { module, item } => (module.clone(), Some(item.clone())),
+            };
+            if let Err(err) = self.load_module(&module, from_dir, decl.span, merged) {
+                // A module naming itself is a cycle even when the declared name
+                // differs from the file stem and no matching `.rsp` exists.
+                if module == scope.current_module && matches!(&err, ResolveError::NotFound { .. }) {
+                    return Err(ResolveError::Cycle(vec![
+                        scope.current_module.to_string(),
+                        module,
+                    ]));
+                }
+                return Err(err);
+            }
+            let target_exports = self.exports.get(&module).cloned().ok_or_else(|| {
+                ResolveError::ReexportUnavailable {
+                    name: module.clone(),
+                    span: decl.span,
+                }
+            })?;
+            let candidates: Vec<(String, String)> = match &item {
+                None => target_exports.into_iter().collect(),
+                Some(item_name) => {
+                    let canonical = target_exports.get(item_name).cloned().ok_or_else(|| {
+                        ResolveError::UnknownReexportItem {
+                            module: module.clone(),
+                            item: item_name.clone(),
+                            span: decl.span,
+                        }
+                    })?;
+                    let alias = decl.alias.clone().unwrap_or_else(|| item_name.clone());
+                    vec![(alias, canonical)]
+                }
+            };
+            for (short, canonical) in candidates {
+                validate_reexport_alias(&short, decl.span)?;
+                if own_globals.contains(&short) {
+                    return Err(ResolveError::ReexportCollision {
+                        name: short,
+                        existing: "a top-level definition in the current module",
+                        span: decl.span,
+                    });
+                }
+                if !reexported_names.insert(short.clone()) {
+                    return Err(ResolveError::ReexportCollision {
+                        name: short,
+                        existing: "another re-export in the current module",
+                        span: decl.span,
+                    });
+                }
+                let full_alias = match scope.namespace_prefix {
+                    Some(prefix) => qualify(prefix, &short),
+                    None => short.clone(),
+                };
+                self.aliases.insert(full_alias, canonical.clone());
+                exports.insert(short, canonical);
+            }
+        }
+        Ok(exports)
     }
 }
 
@@ -378,15 +547,162 @@ fn canonicalize_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[derive(Debug, Clone)]
+struct ReexportDecl {
+    target: ReexportTarget,
+    alias: Option<String>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+enum ReexportTarget {
+    Module(String),
+    Item { module: String, item: String },
+}
+
+/// Namespace context for resolving re-export aliases: imported modules use
+/// qualified aliases (`name/alias`); the entry file and REPL use bare aliases.
+struct ReexportScope<'a> {
+    current_module: &'a str,
+    namespace_prefix: Option<&'a str>,
+}
+
+impl<'a> ReexportScope<'a> {
+    fn module(name: &'a str) -> Self {
+        Self {
+            current_module: name,
+            namespace_prefix: Some(name),
+        }
+    }
+
+    fn entry(current_module: &'a str) -> Self {
+        Self {
+            current_module,
+            namespace_prefix: None,
+        }
+    }
+}
+
+/// Validate a `(reexport …)` form's syntax without touching the filesystem.
+fn parse_reexport_decl(
+    target: &str,
+    alias: Option<String>,
+    span: Span,
+) -> Result<ReexportDecl, ResolveError> {
+    let parsed = match target.matches('/').count() {
+        0 => {
+            validate_module_name(target, span)?;
+            ReexportTarget::Module(target.to_string())
+        }
+        1 => {
+            let (module, item) = target.split_once('/').expect("single slash");
+            if item.is_empty() {
+                return Err(ResolveError::InvalidReexportTarget {
+                    target: target.to_string(),
+                    span,
+                });
+            }
+            validate_module_name(module, span)?;
+            ReexportTarget::Item {
+                module: module.to_string(),
+                item: item.to_string(),
+            }
+        }
+        _ => {
+            return Err(ResolveError::InvalidReexportTarget {
+                target: target.to_string(),
+                span,
+            });
+        }
+    };
+    if let Some(a) = alias.as_deref() {
+        validate_reexport_alias(a, span)?;
+    }
+    match (&parsed, &alias) {
+        (ReexportTarget::Module(m), Some(a)) => Err(ResolveError::UnsupportedModuleAlias {
+            module: m.clone(),
+            alias: a.clone(),
+            span,
+        }),
+        (ReexportTarget::Item { item, .. }, None) => {
+            validate_reexport_alias(item, span)?;
+            Ok(ReexportDecl {
+                target: parsed,
+                alias: None,
+                span,
+            })
+        }
+        _ => Ok(ReexportDecl {
+            target: parsed,
+            alias,
+            span,
+        }),
+    }
+}
+
+fn validate_reexport_alias(alias: &str, span: Span) -> Result<(), ResolveError> {
+    if alias.is_empty() || alias.contains('/') {
+        return Err(ResolveError::InvalidReexportAlias {
+            name: alias.to_string(),
+            span,
+        });
+    }
+    if builtins::is_reserved_name(alias) {
+        return Err(ResolveError::ReservedReexportAlias {
+            name: alias.to_string(),
+            span,
+        });
+    }
+    Ok(())
+}
+
+fn base_exports(prefix: Option<&str>, items: &[TopLevel]) -> BTreeMap<String, String> {
+    let mut exports = BTreeMap::new();
+    for name in collect_globals(items) {
+        let full = match prefix {
+            Some(mod_name) => qualify(mod_name, &name),
+            None => name.clone(),
+        };
+        exports.insert(name, full);
+    }
+    exports
+}
+
+/// Rewrite references in module items with qualified aliases, and references in
+/// entry/REPL items (`entry_start..`) with the full alias map (including bare
+/// entry/REPL aliases).
+fn apply_alias_rewrites(resolver: &Resolver, merged: &mut [TopLevel], entry_start: usize) {
+    if resolver.aliases.is_empty() {
+        return;
+    }
+    let qualified: BTreeMap<String, String> = resolver
+        .aliases
+        .iter()
+        .filter(|(alias, _)| alias.contains('/'))
+        .map(|(alias, canonical)| (alias.clone(), canonical.clone()))
+        .collect();
+    if !qualified.is_empty() {
+        let mut rename = |name: &str| qualified.get(name).cloned();
+        for it in &mut merged[..entry_start] {
+            rewrite_toplevel(it, &mut rename, false);
+        }
+    }
+    let mut rename = |name: &str| resolver.aliases.get(name).cloned();
+    for it in &mut merged[entry_start..] {
+        rewrite_toplevel(it, &mut rename, false);
+    }
+}
+
 struct ModuleSplit {
     name: String,
     decl_span: Option<Span>,
     imports: Vec<(String, Span)>,
+    reexports: Vec<ReexportDecl>,
     items: Vec<TopLevel>,
 }
 
-/// Split out module/import forms. If `require_module_first`, `(module …)` may
-/// only appear as the first item.
+/// Split out module/import/reexport forms. If `require_module_first`,
+/// `(module …)` may only appear as the first item.
 fn split_module(
     raw: Vec<TopLevel>,
     file_stem: &str,
@@ -394,6 +710,7 @@ fn split_module(
 ) -> Result<ModuleSplit, ResolveError> {
     let mut mod_name: Option<(String, Span)> = None;
     let mut imports = Vec::new();
+    let mut reexports = Vec::new();
     let mut items = Vec::new();
     let mut seen_non_module = false;
 
@@ -414,6 +731,14 @@ fn split_module(
                 seen_non_module = true;
                 imports.push((name, span));
             }
+            TopLevel::Reexport {
+                target,
+                alias,
+                span,
+            } => {
+                reexports.push(parse_reexport_decl(&target, alias, span)?);
+                seen_non_module = true;
+            }
             other => {
                 seen_non_module = true;
                 items.push(other);
@@ -429,14 +754,31 @@ fn split_module(
         name,
         decl_span,
         imports,
+        reexports,
         items,
     })
 }
 
-fn prefix_items(mod_name: &str, mut items: Vec<TopLevel>) -> Vec<TopLevel> {
+#[cfg(test)]
+fn prefix_items(mod_name: &str, items: Vec<TopLevel>) -> Vec<TopLevel> {
     let globals = collect_globals(&items);
+    prefix_items_with_globals(mod_name, items, &globals)
+}
+
+fn prefix_items_with_globals(
+    mod_name: &str,
+    mut items: Vec<TopLevel>,
+    globals: &HashSet<String>,
+) -> Vec<TopLevel> {
+    let mut rename = |name: &str| {
+        if globals.contains(name) {
+            Some(qualify(mod_name, name))
+        } else {
+            None
+        }
+    };
     for it in &mut items {
-        prefix_toplevel(it, mod_name, &globals);
+        rewrite_toplevel(it, &mut rename, true);
     }
     items
 }
@@ -472,7 +814,10 @@ fn collect_globals(items: &[TopLevel]) -> HashSet<String> {
             TopLevel::DefMacro(m) => {
                 g.insert(m.name.clone());
             }
-            TopLevel::Impl(_) | TopLevel::Module { .. } | TopLevel::Import { .. } => {}
+            TopLevel::Impl(_)
+            | TopLevel::Module { .. }
+            | TopLevel::Import { .. }
+            | TopLevel::Reexport { .. } => {}
         }
     }
     g
@@ -482,159 +827,183 @@ fn qualify(mod_name: &str, name: &str) -> String {
     format!("{mod_name}/{name}")
 }
 
-fn rename_if_global(name: &mut String, mod_name: &str, globals: &HashSet<String>) {
-    if globals.contains(name.as_str()) {
-        *name = qualify(mod_name, name);
+fn rewrite_name<R: FnMut(&str) -> Option<String>>(name: &mut String, rename: &mut R) {
+    if let Some(new_name) = rename(name.as_str()) {
+        *name = new_name;
     }
 }
 
-fn prefix_toplevel(it: &mut TopLevel, mod_name: &str, globals: &HashSet<String>) {
+/// Scope-aware identifier rewrite over one top-level item. `rename_defs`
+/// controls whether definition names (function/type/macro names and enum
+/// variants) are rewritten too; reference-only passes (aliases) leave canonical
+/// definitions untouched.
+fn rewrite_toplevel<R: FnMut(&str) -> Option<String>>(
+    it: &mut TopLevel,
+    rename: &mut R,
+    rename_defs: bool,
+) {
     match it {
         TopLevel::Function(f) => {
-            rename_if_global(&mut f.name, mod_name, globals);
-            for p in &mut f.params {
-                rename_type(&mut p.ty, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut f.name, rename);
             }
-            rename_type(&mut f.ret, mod_name, globals);
+            for p in &mut f.params {
+                rewrite_type(&mut p.ty, rename);
+            }
+            rewrite_type(&mut f.ret, rename);
             let mut locals = HashSet::new();
             for p in &f.params {
                 locals.insert(p.name.clone());
             }
-            rename_expr(&mut f.body, mod_name, globals, &mut locals);
+            rewrite_expr(&mut f.body, rename, &mut locals, &HashSet::new());
         }
         TopLevel::GenericFunction(g) => {
-            rename_if_global(&mut g.name, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut g.name, rename);
+            }
             for (_tp, bound) in &mut g.type_params {
                 if let Some(b) = bound {
-                    rename_if_global(b, mod_name, globals);
+                    rewrite_name(b, rename);
                 }
             }
-            let mut type_params: HashSet<String> =
+            let type_params: HashSet<String> =
                 g.type_params.iter().map(|(n, _)| n.clone()).collect();
             for p in &mut g.params {
-                rename_type_with_params(&mut p.ty, mod_name, globals, &type_params);
+                rewrite_type_with_params(&mut p.ty, rename, &type_params);
             }
-            rename_type_with_params(&mut g.ret, mod_name, globals, &type_params);
+            rewrite_type_with_params(&mut g.ret, rename, &type_params);
             let mut locals = HashSet::new();
             for p in &g.params {
                 locals.insert(p.name.clone());
             }
-            // Type params are not value locals; keep them out of value rename.
-            let _ = &mut type_params;
-            rename_expr(&mut g.body, mod_name, globals, &mut locals);
+            rewrite_expr(&mut g.body, rename, &mut locals, &type_params);
         }
         TopLevel::Const(c) => {
-            rename_if_global(&mut c.name, mod_name, globals);
-            rename_type(&mut c.ty, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut c.name, rename);
+            }
+            rewrite_type(&mut c.ty, rename);
             let mut locals = HashSet::new();
-            rename_expr(&mut c.value, mod_name, globals, &mut locals);
+            rewrite_expr(&mut c.value, rename, &mut locals, &HashSet::new());
         }
         TopLevel::Extern(e) => {
-            rename_if_global(&mut e.name, mod_name, globals);
-            for p in &mut e.params {
-                rename_type(&mut p.ty, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut e.name, rename);
             }
-            rename_type(&mut e.ret, mod_name, globals);
+            for p in &mut e.params {
+                rewrite_type(&mut p.ty, rename);
+            }
+            rewrite_type(&mut e.ret, rename);
         }
         TopLevel::Struct(s) => {
-            rename_if_global(&mut s.name, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut s.name, rename);
+            }
             for f in &mut s.fields {
-                rename_type(&mut f.ty, mod_name, globals);
+                rewrite_type(&mut f.ty, rename);
             }
         }
         TopLevel::Enum(e) => {
-            rename_if_global(&mut e.name, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut e.name, rename);
+            }
             for v in &mut e.variants {
-                rename_if_global(&mut v.name, mod_name, globals);
+                if rename_defs {
+                    rewrite_name(&mut v.name, rename);
+                }
                 if let Some(p) = &mut v.payload {
-                    rename_type(p, mod_name, globals);
+                    rewrite_type(p, rename);
                 }
             }
         }
         TopLevel::Trait(t) => {
-            rename_if_global(&mut t.name, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut t.name, rename);
+            }
             for m in &mut t.methods {
                 for p in &mut m.params {
-                    rename_type(&mut p.ty, mod_name, globals);
+                    rewrite_type(&mut p.ty, rename);
                 }
-                rename_type(&mut m.ret, mod_name, globals);
+                rewrite_type(&mut m.ret, rename);
             }
         }
         TopLevel::Impl(ib) => {
-            rename_if_global(&mut ib.trait_name, mod_name, globals);
-            rename_type(&mut ib.for_ty, mod_name, globals);
+            rewrite_name(&mut ib.trait_name, rename);
+            rewrite_type(&mut ib.for_ty, rename);
             for m in &mut ib.methods {
                 for p in &mut m.params {
-                    rename_type(&mut p.ty, mod_name, globals);
+                    rewrite_type(&mut p.ty, rename);
                 }
-                rename_type(&mut m.ret, mod_name, globals);
+                rewrite_type(&mut m.ret, rename);
                 let mut locals = HashSet::new();
                 for p in &m.params {
                     locals.insert(p.name.clone());
                 }
-                rename_expr(&mut m.body, mod_name, globals, &mut locals);
+                rewrite_expr(&mut m.body, rename, &mut locals, &HashSet::new());
             }
         }
         TopLevel::DefMacro(m) => {
-            rename_if_global(&mut m.name, mod_name, globals);
+            if rename_defs {
+                rewrite_name(&mut m.name, rename);
+            }
             // Macro params are binding names in the template; treat as locals.
             let mut locals: HashSet<String> = m.params.iter().cloned().collect();
-            rename_expr(&mut m.template, mod_name, globals, &mut locals);
+            rewrite_expr(&mut m.template, rename, &mut locals, &HashSet::new());
         }
-        TopLevel::Module { .. } | TopLevel::Import { .. } => {}
+        TopLevel::Module { .. } | TopLevel::Import { .. } | TopLevel::Reexport { .. } => {}
     }
 }
 
-fn rename_type(ty: &mut Type, mod_name: &str, globals: &HashSet<String>) {
-    rename_type_with_params(ty, mod_name, globals, &HashSet::new())
+fn rewrite_type<R: FnMut(&str) -> Option<String>>(ty: &mut Type, rename: &mut R) {
+    let type_params = HashSet::new();
+    rewrite_type_with_params(ty, rename, &type_params);
 }
 
-fn rename_type_with_params(
+fn rewrite_type_with_params<R: FnMut(&str) -> Option<String>>(
     ty: &mut Type,
-    mod_name: &str,
-    globals: &HashSet<String>,
+    rename: &mut R,
     type_params: &HashSet<String>,
 ) {
     match ty {
         Type::Named(n) => {
             if !type_params.contains(n.as_str()) {
-                rename_if_global(n, mod_name, globals);
+                rewrite_name(n, rename);
             }
         }
-        Type::Array { elem, .. } => rename_type_with_params(elem, mod_name, globals, type_params),
-        Type::Ref(inner) => rename_type_with_params(inner, mod_name, globals, type_params),
+        Type::Array { elem, .. } => rewrite_type_with_params(elem, rename, type_params),
+        Type::Ref(inner) => rewrite_type_with_params(inner, rename, type_params),
         Type::Box(inner) | Type::Rc(inner) | Type::Weak(inner) => {
-            rename_type_with_params(inner, mod_name, globals, type_params)
+            rewrite_type_with_params(inner, rename, type_params)
         }
-        Type::Vec { elem } => rename_type_with_params(elem, mod_name, globals, type_params),
+        Type::Vec { elem } => rewrite_type_with_params(elem, rename, type_params),
         Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit => {}
     }
 }
 
-fn rename_expr(
+fn rewrite_expr<R: FnMut(&str) -> Option<String>>(
     expr: &mut Expr,
-    mod_name: &str,
-    globals: &HashSet<String>,
+    rename: &mut R,
     locals: &mut HashSet<String>,
+    type_params: &HashSet<String>,
 ) {
     match &mut expr.kind {
         ExprKind::Lit(_) | ExprKind::Break => {}
         ExprKind::Var(name) => {
             if !locals.contains(name.as_str()) {
-                rename_if_global(name, mod_name, globals);
+                rewrite_name(name, rename);
             }
         }
         ExprKind::Set { name, value } => {
             // set! targets locals/params only; still rename the value.
             let _ = name;
-            rename_expr(value, mod_name, globals, locals);
+            rewrite_expr(value, rename, locals, type_params);
         }
         ExprKind::Call { callee, args } => {
             if !locals.contains(callee.as_str()) {
-                rename_if_global(callee, mod_name, globals);
+                rewrite_name(callee, rename);
             }
             for a in args {
-                rename_expr(a, mod_name, globals, locals);
+                rewrite_expr(a, rename, locals, type_params);
             }
         }
         ExprKind::If {
@@ -642,55 +1011,55 @@ fn rename_expr(
             then_branch,
             else_branch,
         } => {
-            rename_expr(cond, mod_name, globals, locals);
-            rename_expr(then_branch, mod_name, globals, locals);
-            rename_expr(else_branch, mod_name, globals, locals);
+            rewrite_expr(cond, rename, locals, type_params);
+            rewrite_expr(then_branch, rename, locals, type_params);
+            rewrite_expr(else_branch, rename, locals, type_params);
         }
         ExprKind::Let { bindings, body } => {
             for b in bindings.iter_mut() {
-                rename_type(&mut b.ty, mod_name, globals);
-                rename_expr(&mut b.value, mod_name, globals, locals);
+                rewrite_type_with_params(&mut b.ty, rename, type_params);
+                rewrite_expr(&mut b.value, rename, locals, type_params);
             }
             let mut inner = locals.clone();
             for b in bindings.iter() {
                 inner.insert(b.name.clone());
             }
-            rename_expr(body, mod_name, globals, &mut inner);
+            rewrite_expr(body, rename, &mut inner, type_params);
         }
         ExprKind::Do(es) => {
             for e in es {
-                rename_expr(e, mod_name, globals, locals);
+                rewrite_expr(e, rename, locals, type_params);
             }
         }
         ExprKind::Cast { ty, expr } => {
-            rename_type(ty, mod_name, globals);
-            rename_expr(expr, mod_name, globals, locals);
+            rewrite_type_with_params(ty, rename, type_params);
+            rewrite_expr(expr, rename, locals, type_params);
         }
         ExprKind::While { cond, body } => {
-            rename_expr(cond, mod_name, globals, locals);
-            rename_expr(body, mod_name, globals, locals);
+            rewrite_expr(cond, rename, locals, type_params);
+            rewrite_expr(body, rename, locals, type_params);
         }
-        ExprKind::Loop { body } => rename_expr(body, mod_name, globals, locals),
+        ExprKind::Loop { body } => rewrite_expr(body, rename, locals, type_params),
         ExprKind::ArrayLit { elem_ty, elems } => {
-            rename_type(elem_ty, mod_name, globals);
+            rewrite_type_with_params(elem_ty, rename, type_params);
             for e in elems {
-                rename_expr(e, mod_name, globals, locals);
+                rewrite_expr(e, rename, locals, type_params);
             }
         }
-        ExprKind::BoxOf { expr } => rename_expr(expr, mod_name, globals, locals),
-        ExprKind::VecNew { elem_ty } => rename_type(elem_ty, mod_name, globals),
+        ExprKind::BoxOf { expr } => rewrite_expr(expr, rename, locals, type_params),
+        ExprKind::VecNew { elem_ty } => rewrite_type_with_params(elem_ty, rename, type_params),
         ExprKind::Field { base, field: _ } => {
-            rename_expr(base, mod_name, globals, locals);
+            rewrite_expr(base, rename, locals, type_params);
         }
         ExprKind::Match { scrutinee, arms } => {
-            rename_expr(scrutinee, mod_name, globals, locals);
+            rewrite_expr(scrutinee, rename, locals, type_params);
             for arm in arms {
-                rename_if_global(&mut arm.variant, mod_name, globals);
+                rewrite_name(&mut arm.variant, rename);
                 let mut inner = locals.clone();
                 if let Some(b) = &arm.binding {
                     inner.insert(b.clone());
                 }
-                rename_expr(&mut arm.body, mod_name, globals, &mut inner);
+                rewrite_expr(&mut arm.body, rename, &mut inner, type_params);
             }
         }
     }
@@ -1194,5 +1563,589 @@ mod tests {
             }
             other => panic!("expected NotFound, got {other:?}"),
         }
+    }
+
+    fn find_function<'a>(prog: &'a Program, name: &str) -> &'a Function {
+        prog.items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::Function(f) if f.name == name => Some(f),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing function {name:?}; have {:?}", function_names(prog)))
+    }
+
+    fn collect_names(expr: &Expr, callees: &mut Vec<String>, vars: &mut Vec<String>) {
+        match &expr.kind {
+            ExprKind::Lit(_) | ExprKind::Break => {}
+            ExprKind::Var(name) => vars.push(name.clone()),
+            ExprKind::Call { callee, args } => {
+                callees.push(callee.clone());
+                for a in args {
+                    collect_names(a, callees, vars);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                collect_names(cond, callees, vars);
+                collect_names(then_branch, callees, vars);
+                collect_names(else_branch, callees, vars);
+            }
+            ExprKind::Let { bindings, body } => {
+                for b in bindings {
+                    collect_names(&b.value, callees, vars);
+                }
+                collect_names(body, callees, vars);
+            }
+            ExprKind::Do(es) => {
+                for e in es {
+                    collect_names(e, callees, vars);
+                }
+            }
+            ExprKind::Cast { expr, .. } | ExprKind::BoxOf { expr } => {
+                collect_names(expr, callees, vars);
+            }
+            ExprKind::Set { value, .. } => collect_names(value, callees, vars),
+            ExprKind::While { cond, body } => {
+                collect_names(cond, callees, vars);
+                collect_names(body, callees, vars);
+            }
+            ExprKind::Loop { body } => collect_names(body, callees, vars),
+            ExprKind::ArrayLit { elems, .. } => {
+                for e in elems {
+                    collect_names(e, callees, vars);
+                }
+            }
+            ExprKind::VecNew { .. } => {}
+            ExprKind::Field { base, .. } => collect_names(base, callees, vars),
+            ExprKind::Match { scrutinee, arms } => {
+                collect_names(scrutinee, callees, vars);
+                for arm in arms {
+                    collect_names(&arm.body, callees, vars);
+                }
+            }
+        }
+    }
+
+    fn expr_names(expr: &Expr) -> (Vec<String>, Vec<String>) {
+        let mut callees = Vec::new();
+        let mut vars = Vec::new();
+        collect_names(expr, &mut callees, &mut vars);
+        (callees, vars)
+    }
+
+    fn function_expr_names(prog: &Program, name: &str) -> (Vec<String>, Vec<String>) {
+        expr_names(&find_function(prog, name).body)
+    }
+
+    fn entry_err(tmp: &TempDir, file: &str, src: &str) -> ResolveError {
+        let entry = tmp.write(file, src);
+        resolve_src(&entry).unwrap_err()
+    }
+
+    #[test]
+    fn reexport_item_and_alias_rewrite_references() {
+        let tmp = TempDir::new("reexport-item");
+        tmp.write(
+            "lib.rsp",
+            "(module lib)\n(defn foo [] -> i32 1)\n(defn bar [] -> i32 2)\n",
+        );
+        tmp.write(
+            "facade.rsp",
+            r#"
+            (module facade)
+            (import lib)
+            (reexport lib/foo)
+            (reexport lib/bar as renamed)
+            (defn use-foo [] -> i32 (foo))
+            (defn use-renamed [] -> i32 (renamed))
+            "#,
+        );
+        let entry = tmp.write(
+            "main.rsp",
+            r#"
+            (import facade)
+            (reexport facade/foo)
+            (reexport facade/renamed as entry-renamed)
+            (defn main [] -> i32 (do (foo) (entry-renamed)))
+            "#,
+        );
+
+        let prog = resolve_src(&entry).unwrap();
+        assert_eq!(
+            function_names(&prog),
+            vec![
+                "lib/foo",
+                "lib/bar",
+                "facade/use-foo",
+                "facade/use-renamed",
+                "main"
+            ]
+        );
+        assert_eq!(
+            function_expr_names(&prog, "facade/use-foo").0,
+            vec!["lib/foo"]
+        );
+        assert_eq!(
+            function_expr_names(&prog, "facade/use-renamed").0,
+            vec!["lib/bar"]
+        );
+        assert_eq!(
+            function_expr_names(&prog, "main").0,
+            vec!["lib/foo", "lib/bar"]
+        );
+    }
+
+    #[test]
+    fn reexport_whole_module_covers_all_export_kinds() {
+        let tmp = TempDir::new("reexport-whole");
+        tmp.write(
+            "lib.rsp",
+            r#"
+            (module lib)
+            (defn add [x: i32, y: i32] -> i32 (+ x y))
+            (def ANSWER: i32 40)
+            (struct Point [x: i32, y: i32])
+            (enum Color Red Blue)
+            (trait Show (show [self] -> str))
+            (defmacro twice [e] (+ e e))
+            "#,
+        );
+        tmp.write(
+            "facade.rsp",
+            r#"
+            (module facade)
+            (reexport lib)
+            (defn maker [p: Point] -> i32 (+ (add (field p x) (field p y)) ANSWER))
+            (defn show-it [T: Show] [x: T] -> str (show x))
+            (impl Show for Point (show [self] -> str "point"))
+            (defmacro m [] (twice 7))
+            (defn color [c: Color] -> i32 (match c (Red 1) (Blue 2)))
+            "#,
+        );
+        let entry = tmp.write(
+            "main.rsp",
+            r#"
+            (import facade)
+            (reexport facade)
+            (defn main [] -> i32
+              (do (add 1 2) (maker (Point 1 2)) (color (Red)) (twice 3) 0))
+            "#,
+        );
+
+        let prog = resolve_src(&entry).unwrap();
+        assert!(
+            prog.items
+                .iter()
+                .any(|it| matches!(it, TopLevel::Const(c) if c.name == "lib/ANSWER"))
+        );
+        assert!(
+            prog.items
+                .iter()
+                .any(|it| matches!(it, TopLevel::Struct(s) if s.name == "lib/Point"))
+        );
+        assert!(
+            prog.items
+                .iter()
+                .any(|it| matches!(it, TopLevel::Enum(e) if e.name == "lib/Color"))
+        );
+        assert!(
+            prog.items
+                .iter()
+                .any(|it| matches!(it, TopLevel::Trait(t) if t.name == "lib/Show"))
+        );
+
+        let maker = find_function(&prog, "facade/maker");
+        assert_eq!(maker.params[0].ty, Type::Named("lib/Point".into()));
+        let (callees, vars) = expr_names(&maker.body);
+        assert_eq!(callees, vec!["+", "lib/add"]);
+        assert!(vars.contains(&"lib/ANSWER".to_string()), "{vars:?}");
+
+        let show_it = prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::GenericFunction(g) if g.name == "facade/show-it" => Some(g),
+                _ => None,
+            })
+            .expect("facade/show-it");
+        assert_eq!(
+            show_it.type_params,
+            vec![("T".to_string(), Some("lib/Show".to_string()))]
+        );
+
+        let imp = prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::Impl(ib) => Some(ib),
+                _ => None,
+            })
+            .expect("impl block");
+        assert_eq!(imp.trait_name, "lib/Show");
+        assert_eq!(imp.for_ty, Type::Named("lib/Point".into()));
+
+        let defmacro = prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::DefMacro(m) if m.name == "facade/m" => Some(m),
+                _ => None,
+            })
+            .expect("facade/m");
+        assert_eq!(expr_names(&defmacro.template).0, vec!["lib/twice"]);
+
+        let color = find_function(&prog, "facade/color");
+        assert_eq!(color.params[0].ty, Type::Named("lib/Color".into()));
+        match &color.body.kind {
+            ExprKind::Match { arms, .. } => {
+                let variants: Vec<&str> = arms.iter().map(|a| a.variant.as_str()).collect();
+                assert_eq!(variants, vec!["lib/Red", "lib/Blue"]);
+            }
+            other => panic!("expected match, got {other:?}"),
+        }
+
+        assert_eq!(
+            function_expr_names(&prog, "main").0,
+            vec![
+                "lib/add",
+                "facade/maker",
+                "lib/Point",
+                "facade/color",
+                "lib/Red",
+                "lib/twice"
+            ]
+        );
+    }
+
+    #[test]
+    fn reexport_chains_transitively_and_via_imports() {
+        let tmp = TempDir::new("reexport-chain");
+        tmp.write("lib.rsp", "(module lib)\n(defn foo [] -> i32 7)\n");
+        tmp.write(
+            "f1.rsp",
+            "(module f1)\n(import lib)\n(reexport lib/foo as bar)\n",
+        );
+        tmp.write("f2.rsp", "(module f2)\n(reexport f1)\n");
+        tmp.write(
+            "client.rsp",
+            "(module client)\n(import f2)\n(defn call [] -> i32 (f2/bar))\n",
+        );
+        let entry = tmp.write(
+            "main.rsp",
+            r#"
+            (import client)
+            (import f2)
+            (reexport f2)
+            (defn main [] -> i32 (do (bar) (f2/bar) (client/call)))
+            "#,
+        );
+
+        let prog = resolve_src(&entry).unwrap();
+        assert_eq!(
+            function_names(&prog),
+            vec!["lib/foo", "client/call", "main"]
+        );
+        assert_eq!(function_expr_names(&prog, "client/call").0, vec!["lib/foo"]);
+        assert_eq!(
+            function_expr_names(&prog, "main").0,
+            vec!["lib/foo", "lib/foo", "client/call"]
+        );
+    }
+
+    #[test]
+    fn reexport_syntax_and_unknown_item_errors() {
+        let tmp = TempDir::new("reexport-errors");
+        tmp.write("lib.rsp", "(module lib)\n(defn foo [] -> i32 1)\n");
+        let main = "(defn main [] -> i32 0)\n";
+
+        match entry_err(&tmp, "e1.rsp", &format!("(reexport lib as x)\n{main}")) {
+            ResolveError::UnsupportedModuleAlias {
+                module,
+                alias,
+                span,
+            } => {
+                assert_eq!(module, "lib");
+                assert_eq!(alias, "x");
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected UnsupportedModuleAlias, got {other:?}"),
+        }
+        // Syntax errors must win over filesystem lookup.
+        match entry_err(&tmp, "e2.rsp", &format!("(reexport missing as x)\n{main}")) {
+            ResolveError::UnsupportedModuleAlias { module, .. } => assert_eq!(module, "missing"),
+            other => panic!("expected UnsupportedModuleAlias, got {other:?}"),
+        }
+        for (file, target) in [
+            ("e3.rsp", "lib/foo/bar"),
+            ("e4.rsp", "lib/"),
+            ("e5.rsp", "missing/foo/bar"),
+        ] {
+            match entry_err(&tmp, file, &format!("(reexport {target})\n{main}")) {
+                ResolveError::InvalidReexportTarget { span, .. } => {
+                    assert!(span.end > span.start);
+                }
+                other => panic!("expected InvalidReexportTarget for {target}, got {other:?}"),
+            }
+        }
+        for (file, target, bad_name) in [("e6.rsp", "/abs", ""), ("e7.rsp", "bad!/foo", "bad!")] {
+            match entry_err(&tmp, file, &format!("(reexport {target})\n{main}")) {
+                ResolveError::InvalidModuleName { name, .. } => assert_eq!(name, bad_name),
+                other => panic!("expected InvalidModuleName for {target}, got {other:?}"),
+            }
+        }
+        match entry_err(&tmp, "e8.rsp", &format!("(reexport lib/nope)\n{main}")) {
+            ResolveError::UnknownReexportItem { module, item, span } => {
+                assert_eq!(module, "lib");
+                assert_eq!(item, "nope");
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected UnknownReexportItem, got {other:?}"),
+        }
+        match entry_err(
+            &tmp,
+            "e9.rsp",
+            &format!("(reexport lib/foo as a/b)\n{main}"),
+        ) {
+            ResolveError::InvalidReexportAlias { name, .. } => assert_eq!(name, "a/b"),
+            other => panic!("expected InvalidReexportAlias, got {other:?}"),
+        }
+        for (file, alias) in [
+            ("e10.rsp", "println"),
+            ("e11.rsp", "__x"),
+            ("e12.rsp", "risp_x"),
+            ("e13.rsp", "reexport"),
+        ] {
+            match entry_err(
+                &tmp,
+                file,
+                &format!("(reexport lib/foo as {alias})\n{main}"),
+            ) {
+                ResolveError::ReservedReexportAlias { name, .. } => assert_eq!(name, alias),
+                other => panic!("expected ReservedReexportAlias for {alias}, got {other:?}"),
+            }
+        }
+        match entry_err(&tmp, "e14.rsp", &format!("(reexport missing)\n{main}")) {
+            ResolveError::NotFound { name, .. } => assert_eq!(name, "missing"),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reexport_collisions_and_deterministic_expansion() {
+        let tmp = TempDir::new("reexport-collisions");
+        tmp.write(
+            "lib.rsp",
+            concat!(
+                "(module lib)\n",
+                "(defn zeta [] -> i32 1)\n",
+                "(defn alpha [] -> i32 2)\n",
+                "(defn foo [] -> i32 3)\n",
+                "(defn bar [] -> i32 4)\n",
+            ),
+        );
+        let main = "(defn main [] -> i32 0)\n";
+
+        match entry_err(
+            &tmp,
+            "c1.rsp",
+            &format!("(reexport lib/foo as bar)\n(defn bar [] -> i32 0)\n{main}"),
+        ) {
+            ResolveError::ReexportCollision { name, existing, .. } => {
+                assert_eq!(name, "bar");
+                assert!(existing.contains("definition"), "{existing}");
+            }
+            other => panic!("expected definition collision, got {other:?}"),
+        }
+        match entry_err(
+            &tmp,
+            "c2.rsp",
+            &format!("(reexport lib/foo as x)\n(reexport lib/bar as x)\n{main}"),
+        ) {
+            ResolveError::ReexportCollision { name, existing, .. } => {
+                assert_eq!(name, "x");
+                assert!(existing.contains("re-export"), "{existing}");
+            }
+            other => panic!("expected duplicate re-export collision, got {other:?}"),
+        }
+        // Whole-module expansion walks exports in sorted order, so `alpha` is
+        // reported before `zeta` regardless of declaration order.
+        match entry_err(
+            &tmp,
+            "c3.rsp",
+            &format!("(reexport lib)\n(defn zeta [] -> i32 0)\n(defn alpha [] -> i32 0)\n{main}"),
+        ) {
+            ResolveError::ReexportCollision { name, .. } => assert_eq!(name, "alpha"),
+            other => panic!("expected sorted collision, got {other:?}"),
+        }
+
+        tmp.write("weird.rsp", "(module weird)\n(defn __hidden [] -> i32 1)\n");
+        match entry_err(&tmp, "c4.rsp", &format!("(reexport weird)\n{main}")) {
+            ResolveError::ReservedReexportAlias { name, .. } => assert_eq!(name, "__hidden"),
+            other => panic!("expected reserved alias error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn imported_module_reexport_errors_keep_origin() {
+        let tmp = TempDir::new("reexport-origin");
+        tmp.write("lib.rsp", "(module lib)\n(defn foo [] -> i32 1)\n");
+        tmp.write("facade.rsp", "(module facade)\n(reexport lib/missing)\n");
+        let entry = tmp.write("main.rsp", "(import facade)\n(defn main [] -> i32 0)\n");
+
+        let err = resolve_src(&entry).unwrap_err();
+        match &err {
+            ResolveError::InModule { file, src, inner } => {
+                assert!(file.ends_with("facade.rsp"), "{file}");
+                assert!(src.starts_with("(module facade)"));
+                assert!(matches!(
+                    **inner,
+                    ResolveError::UnknownReexportItem { ref module, ref item, .. }
+                        if module == "lib" && item == "missing"
+                ));
+            }
+            other => panic!("expected InModule, got {other:?}"),
+        }
+        let entry_src = "(import facade)\n(defn main [] -> i32 0)\n";
+        let rendered = render_error("main.rsp", entry_src, &err);
+        assert!(rendered.contains("facade.rsp:2:1"), "{rendered}");
+        assert!(rendered.contains("has no exported item"), "{rendered}");
+        assert!(rendered.contains("(reexport lib/missing)"), "{rendered}");
+        assert!(!rendered.contains("main.rsp:"), "{rendered}");
+    }
+
+    #[test]
+    fn reexport_implicit_load_and_cycle_rejection() {
+        let tmp = TempDir::new("reexport-cycle");
+        tmp.write("lib.rsp", "(module lib)\n(defn foo [] -> i32 1)\n");
+        let entry = tmp.write(
+            "implicit.rsp",
+            "(reexport lib)\n(defn main [] -> i32 (foo))\n",
+        );
+        let prog = resolve_src(&entry).unwrap();
+        assert_eq!(function_names(&prog), vec!["lib/foo", "main"]);
+        assert_eq!(function_expr_names(&prog, "main").0, vec!["lib/foo"]);
+
+        tmp.write("a.rsp", "(module a)\n(reexport a)\n(defn fa [] -> i32 1)\n");
+        let entry = tmp.write("cycle.rsp", "(import a)\n(defn main [] -> i32 0)\n");
+        let err = resolve_src(&entry).unwrap_err();
+        match &err {
+            ResolveError::InModule { file, inner, .. } => {
+                assert!(file.ends_with("a.rsp"), "{file}");
+                match inner.as_ref() {
+                    ResolveError::Cycle(names) => {
+                        assert_eq!(names.first().map(String::as_str), Some("cycle"));
+                        assert_eq!(names.last().map(String::as_str), Some("a"));
+                    }
+                    other => panic!("expected Cycle, got {other:?}"),
+                }
+            }
+            other => panic!("expected InModule, got {other:?}"),
+        }
+
+        // A declared module name differing from the file stem still detects
+        // self re-export as a cycle without requiring `<declared>.rsp`.
+        let entry = tmp.write(
+            "declared.rsp",
+            "(module custom)\n(reexport custom)\n(defn main [] -> i32 0)\n",
+        );
+        match resolve_src(&entry).unwrap_err() {
+            ResolveError::Cycle(names) => assert_eq!(names, vec!["custom", "custom"]),
+            other => panic!("expected Cycle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reexport_aliases_are_scope_aware() {
+        let tmp = TempDir::new("reexport-scope");
+        tmp.write(
+            "lib.rsp",
+            "(module lib)\n(defn foo [] -> i32 1)\n(struct Point [x: i32])\n",
+        );
+        let entry = tmp.write(
+            "main.rsp",
+            r#"
+            (reexport lib/foo as bar)
+            (reexport lib/Point as T)
+            (defn param-shadow [bar: i32] -> i32 bar)
+            (defn let-shadow [] -> i32 (let [bar: i32 5] bar))
+            (defn free-call [] -> i32 (bar))
+            (defmacro mac [bar] (bar))
+            (defn generic-id [T] [x: T] -> T x)
+            (defn mk [] -> T (T 1))
+            (defn uses-fn [] -> i32
+              (do (param-shadow (bar)) (let-shadow) (free-call)))
+            "#,
+        );
+
+        let prog = resolve_src(&entry).unwrap();
+        assert_eq!(
+            expr_names(&find_function(&prog, "param-shadow").body).1,
+            vec!["bar"]
+        );
+        assert_eq!(
+            expr_names(&find_function(&prog, "let-shadow").body).1,
+            vec!["bar"]
+        );
+        assert_eq!(function_expr_names(&prog, "free-call").0, vec!["lib/foo"]);
+        let defmacro = prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::DefMacro(m) if m.name == "mac" => Some(m),
+                _ => None,
+            })
+            .expect("mac");
+        assert_eq!(expr_names(&defmacro.template).0, vec!["bar"]);
+        assert!(expr_names(&defmacro.template).1.is_empty());
+
+        let generic_id = prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::GenericFunction(g) if g.name == "generic-id" => Some(g),
+                _ => None,
+            })
+            .expect("generic-id");
+        assert_eq!(generic_id.params[0].ty, Type::Named("T".into()));
+        assert_eq!(generic_id.ret, Type::Named("T".into()));
+
+        let mk = find_function(&prog, "mk");
+        assert_eq!(mk.ret, Type::Named("lib/Point".into()));
+        assert_eq!(function_expr_names(&prog, "mk").0, vec!["lib/Point"]);
+
+        assert_eq!(
+            function_expr_names(&prog, "uses-fn").0,
+            vec!["param-shadow", "lib/foo", "let-shadow", "free-call"]
+        );
+    }
+
+    #[test]
+    fn prepare_repl_reexport_applies_bare_aliases() {
+        let tmp = TempDir::new("repl-reexport");
+        let lib = tmp.0.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            lib.join("repllib.rsp"),
+            "(module repllib)\n(defn f [] -> i32 1)\n(defn g [] -> i32 2)\n",
+        )
+        .unwrap();
+        let src = "(import repllib)\n(reexport repllib/f as h)\n(reexport repllib/g)\n(defn main [] -> i32 (+ (h) (g)))";
+        let mut prog = parser::parse(src).unwrap();
+        let options = ResolveOptions {
+            include_dirs: vec![lib],
+        };
+        prepare_repl(&mut prog, &options).unwrap();
+        assert_eq!(
+            function_names(&prog),
+            vec!["repllib/f", "repllib/g", "main"]
+        );
+        assert_eq!(
+            function_expr_names(&prog, "main").0,
+            vec!["+", "repllib/f", "repllib/g"]
+        );
     }
 }

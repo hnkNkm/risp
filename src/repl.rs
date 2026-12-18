@@ -150,7 +150,7 @@ fn print_help() {
          ;   :quit / :q     exit\n\
          ;   :clear         drop accumulated definitions\n\
          ;   :defs          show accumulated definitions\n\
-         ; Definitions (`defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` / `import`) persist across inputs.\n\
+         ; Definitions (`defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` / `import` / `reexport`) persist across inputs.\n\
          ; Other expressions are JIT-evaluated and printed."
     );
 }
@@ -270,7 +270,7 @@ fn user_defined_name_taken(prog: &Program, name: &str) -> bool {
         TopLevel::Trait(t) => t.name == name || t.methods.iter().any(|m| m.name == name),
         TopLevel::Impl(ib) => ib.methods.iter().any(|m| m.name == name),
         TopLevel::DefMacro(m) => m.name == name,
-        TopLevel::Module { .. } | TopLevel::Import { .. } => false,
+        TopLevel::Module { .. } | TopLevel::Import { .. } | TopLevel::Reexport { .. } => false,
     })
 }
 
@@ -368,6 +368,7 @@ fn is_definition(src: &str) -> bool {
         || t.starts_with("(trait")
         || t.starts_with("(impl")
         || t.starts_with("(import")
+        || t.starts_with("(reexport")
         || t.starts_with("(module")
 }
 

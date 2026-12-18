@@ -773,7 +773,8 @@ impl TypeCk {
                 TopLevel::Impl(_)
                 | TopLevel::DefMacro(_)
                 | TopLevel::Module { .. }
-                | TopLevel::Import { .. } => {}
+                | TopLevel::Import { .. }
+                | TopLevel::Reexport { .. } => {}
             }
         }
 
@@ -991,7 +992,8 @@ impl TypeCk {
                 | TopLevel::GenericFunction(_)
                 | TopLevel::DefMacro(_)
                 | TopLevel::Module { .. }
-                | TopLevel::Import { .. } => {}
+                | TopLevel::Import { .. }
+                | TopLevel::Reexport { .. } => {}
             }
         }
 

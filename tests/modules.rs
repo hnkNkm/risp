@@ -320,3 +320,109 @@ fn cli_include_dir_resolves_import_for_run() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 }
+
+#[test]
+fn reexport_through_facades_builds_and_runs() {
+    let tmp = TempDir::new("reexport-run");
+    tmp.write(
+        "lib.rsp",
+        r#"
+        (module lib)
+        (defn add [a: i32, b: i32] -> i32 (+ a b))
+        (def ANSWER: i32 40)
+        (struct Point [x: i32, y: i32])
+        (enum Color Red Blue)
+        (defmacro twice [e] (+ e e))
+        (defn classify [c: Color] -> i32 (match c (Red 1) (Blue 2)))
+        "#,
+    );
+    tmp.write(
+        "facade1.rsp",
+        r#"
+        (module facade1)
+        (import lib)
+        (reexport lib)
+        (reexport lib/add as sum)
+        (defn plus1 [x: i32] -> i32 (add x 1))
+        "#,
+    );
+    tmp.write("facade2.rsp", "(module facade2)\n(reexport facade1)\n");
+    let entry = tmp.write(
+        "main.rsp",
+        r#"
+        (import facade2)
+        (reexport facade2)
+        (reexport lib/ANSWER as BASE)
+        (defn main [] -> i32
+          (do
+            (let [p: Point (Point 1 2)]
+              (println (add (field p x) (field p y))))
+            (println (plus1 (sum 1 2)))
+            (println BASE)
+            (println (twice 21))
+            (println (classify (Red)))
+            0))
+        "#,
+    );
+
+    let out = build(&tmp, &entry);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "3\n4\n40\n42\n1"
+    );
+}
+
+#[test]
+fn reexport_error_diagnostics_point_at_source() {
+    let tmp = TempDir::new("reexport-errors");
+    tmp.write("lib.rsp", "(module lib)\n(defn add [] -> i32 1)\n");
+
+    // Unknown item inside an imported module points at that module's form.
+    tmp.write("facade.rsp", "(module facade)\n(reexport lib/nope)\n");
+    let main = tmp.write(
+        "main_unknown.rsp",
+        "(import facade)\n(defn main [] -> i32 0)\n",
+    );
+    let out = build(&tmp, &main);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("facade.rsp:2:1"), "{stderr}");
+    assert!(stderr.contains("has no exported item"), "{stderr}");
+    assert!(stderr.contains("(reexport lib/nope)"), "{stderr}");
+    assert!(!stderr.contains("main_unknown.rsp"), "{stderr}");
+
+    // Alias colliding with an entry-level definition is rejected with a caret.
+    let main = tmp.write(
+        "main_collision.rsp",
+        "(reexport lib/add as add)\n(defn add [] -> i32 0)\n(defn main [] -> i32 0)\n",
+    );
+    let out = build(&tmp, &main);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("main_collision.rsp:1:1"), "{stderr}");
+    assert!(
+        stderr.contains("collides with a top-level definition"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(reexport lib/add as add)"), "{stderr}");
+
+    // Module alias syntax is rejected before any filesystem lookup.
+    let main = tmp.write(
+        "main_alias.rsp",
+        "(reexport missing as x)\n(defn main [] -> i32 0)\n",
+    );
+    let out = build(&tmp, &main);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("main_alias.rsp:1:1"), "{stderr}");
+    assert!(stderr.contains("not supported"), "{stderr}");
+    assert!(!stderr.contains("not found"), "{stderr}");
+    assert!(!stderr.contains("missing.rsp"), "{stderr}");
+}

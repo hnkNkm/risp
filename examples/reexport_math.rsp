@@ -1,0 +1,12 @@
+; Re-export imported items under bare (entry) names.
+;;! stdout: ok: reexport
+;;! exit: 0
+
+(import math)
+(reexport math)
+(reexport math/add as sum)
+
+(defn main [] -> i32
+  (if (= (add (sum 1 2) 2) 5)
+    (do (println "ok: reexport") 0)
+    1))

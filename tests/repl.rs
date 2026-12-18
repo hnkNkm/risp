@@ -346,3 +346,63 @@ fn repl_import_from_risp_path() {
         "missing result 42 in stdout:\n{stdout}"
     );
 }
+
+#[test]
+fn repl_reexport_makes_bare_aliases_usable() {
+    let tmp = TempDir::new("repl-reexport");
+    tmp.write(
+        "lib/util.rsp",
+        "(module util)\n(defn double [x: i32] -> i32 (* x 2))\n(defn triple [x: i32] -> i32 (* x 3))\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(
+        &[lib.as_path()],
+        None,
+        "(import util)\n(reexport util/double as dbl)\n(dbl 21)\n(reexport util)\n(triple 4)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("; ok"), "missing ; ok in stdout:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "missing result 42 in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with("12")),
+        "missing result 12 in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_reexport_implicitly_loads_module() {
+    let tmp = TempDir::new("repl-reexport-implicit");
+    tmp.write(
+        "lib/implicit.rsp",
+        "(module implicit)\n(defn answer [] -> i32 42)\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(
+        &[lib.as_path()],
+        None,
+        "(reexport implicit/answer as ans)\n(ans)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("; ok"), "missing ; ok in stdout:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "missing result 42 in stdout:\n{stdout}"
+    );
+}

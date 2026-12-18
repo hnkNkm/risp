@@ -140,7 +140,8 @@ pub fn expand(prog: &mut Program) -> Result<(), MacroError> {
             | TopLevel::Trait(_)
             | TopLevel::DefMacro(_)
             | TopLevel::Module { .. }
-            | TopLevel::Import { .. } => {}
+            | TopLevel::Import { .. }
+            | TopLevel::Reexport { .. } => {}
         }
     }
     Ok(())
@@ -416,7 +417,10 @@ fn collect_top_level_names(prog: &Program, names: &mut HashSet<String>) {
                     names.insert(m.name.clone());
                 }
             }
-            TopLevel::DefMacro(_) | TopLevel::Module { .. } | TopLevel::Import { .. } => {}
+            TopLevel::DefMacro(_)
+            | TopLevel::Module { .. }
+            | TopLevel::Import { .. }
+            | TopLevel::Reexport { .. } => {}
         }
     }
 }
@@ -496,6 +500,12 @@ fn collect_program_names(prog: &Program, names: &mut HashSet<String>) {
             }
             TopLevel::Module { name, .. } | TopLevel::Import { name, .. } => {
                 names.insert(name.clone());
+            }
+            TopLevel::Reexport { target, alias, .. } => {
+                names.insert(target.clone());
+                if let Some(alias) = alias {
+                    names.insert(alias.clone());
+                }
             }
         }
     }
