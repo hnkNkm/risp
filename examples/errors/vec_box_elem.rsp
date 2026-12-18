@@ -1,7 +1,0 @@
-; Vec elements cannot be move/nested types like Box yet.
-;;! error_at: 6:9
-;;! error_contains: operator "Vec" cannot be applied to (Box i32)
-
-(defn main [] -> i32
-  (let [v: (Vec (Box i32)) (vec (Box i32))]
-    0))

@@ -259,6 +259,19 @@ fn vget_out_of_bounds_aborts() {
 }
 
 #[test]
+fn vpop_on_empty_vector_aborts() {
+    let src = r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 7)
+      (vpop! v)
+      (vpop! v))))
+"#;
+    assert_vec_failure("vpop-empty", src, "cannot pop from an empty vector");
+}
+
+#[test]
 fn in_bounds_vector_ops_still_work() {
     let src = r#"
 (defn main [] -> i32

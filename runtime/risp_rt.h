@@ -72,6 +72,12 @@ void *risp_vec_push_slot(RispVec *v);
 /** Return a pointer to element `idx`; aborts on NULL vector or out-of-bounds index. */
 void *risp_vec_get_ptr(RispVec *v, int idx);
 
+/**
+ * Shrink the vector by one and return a pointer to the last element slot.
+ * Aborts on NULL vector or empty vector (caller transfers ownership out).
+ */
+void *risp_vec_pop_ptr(RispVec *v);
+
 /** Number of elements (0 for NULL). */
 int risp_vec_len(RispVec *v);
 

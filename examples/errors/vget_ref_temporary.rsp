@@ -1,0 +1,9 @@
+; vget-ref requires a local Vec variable, not a temporary vector.
+;;! error_at: 9:15
+;;! error_contains: vget-ref requires a local Vec variable
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (vget-ref (vec Point) 0)))

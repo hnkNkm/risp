@@ -1,0 +1,179 @@
+; Vec move elements: Named, Box, nested Vec, plus vpop!/vget-ref and drop ownership.
+;;! stdout: point-len=5
+;;! stdout: point-ref=7
+;;! stdout: point-pop=11
+;;! stdout: point-after-pop=4
+;;! stdout: point-set-len=0
+;;! stdout: label-pop=cd
+;;! stdout: box-pop=20
+;;! stdout: box-len=1
+;;! stdout: nested-len=2
+;;! stdout: nested-empty-len=0
+;;! stdout: nested-last-len=2
+;;! stdout: nested-last-val=2
+;;! stdout: nested-after-pop=0
+;;! stdout: reuse-pop=1
+;;! stdout: reuse-len=0
+;;! stdout: reuse-push=2
+;;! stdout: str-pop=hi-
+;;! stdout: rc-pop-live=alive
+;;! stdout: rc-pop-dead=dead
+;;! stdout: node-len=2
+;;! stdout: node-pop=3
+;;! stdout: empty-len=0
+;;! exit: 0
+
+(struct Point [x: i32, y: i32])
+(struct Label [s: str])
+(struct Node [value: i32, children: (Vec Node)])
+
+(defn test-points [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1 2))
+      (vpush! v (Point 2 3))
+      (vpush! v (Point 3 4))
+      (vpush! v (Point 4 5))
+      (vpush! v (Point 5 6))
+      (print "point-len=")
+      (println (vlen v))
+      (let [r: (Ref Point) (vget-ref v 2)]
+        (do
+          (print "point-ref=")
+          (println (+ (field r x) (field r y)))))
+      (let [p: Point (vpop! v)]
+        (do
+          (print "point-pop=")
+          (println (+ (field p x) (field p y)))))
+      (print "point-after-pop=")
+      (println (vlen v))
+      (set! v (vec Point))
+      (print "point-set-len=")
+      (println (vlen v))
+      0)))
+
+(defn test-label [] -> i32
+  (let [v: (Vec Label) (vec Label)]
+    (do
+      (vpush! v (Label (str-concat "a" "b")))
+      (vpush! v (Label (str-concat "c" "d")))
+      (let [p: Label (vpop! v)]
+        (do
+          (set! v (vec Label))
+          (print "label-pop=")
+          (println (field p s))))
+      0)))
+
+(defn test-boxes [] -> i32
+  (let [v: (Vec (Box i32)) (vec (Box i32))]
+    (do
+      (vpush! v (box 10))
+      (vpush! v (box 20))
+      (let [b: (Box i32) (vpop! v)]
+        (do
+          (print "box-pop=")
+          (println (unbox b))))
+      (print "box-len=")
+      (println (vlen v))
+      0)))
+
+(defn test-nested [] -> i32
+  (let [outer: (Vec (Vec i32)) (vec (Vec i32))
+        inner: (Vec i32) (vec i32)]
+    (do
+      (vpush! inner 1)
+      (vpush! inner 2)
+      (vpush! outer inner)
+      (vpush! outer (vec i32))
+      (print "nested-len=")
+      (println (vlen outer))
+      (let [empty: (Vec i32) (vpop! outer)]
+        (do
+          (print "nested-empty-len=")
+          (println (vlen empty))))
+      (let [last: (Vec i32) (vpop! outer)]
+        (do
+          (print "nested-last-len=")
+          (println (vlen last))
+          (print "nested-last-val=")
+          (println (vget last 1))))
+      (print "nested-after-pop=")
+      (println (vlen outer))
+      0)))
+
+(defn test-reuse [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 1)
+      (print "reuse-pop=")
+      (println (vpop! v))
+      (print "reuse-len=")
+      (println (vlen v))
+      (vpush! v 2)
+      (print "reuse-push=")
+      (println (vget v 0))
+      0)))
+
+(defn test-str-pop [] -> i32
+  (let [v: (Vec str) (vec str)]
+    (do
+      (vpush! v (str-concat "o" "k"))
+      (vpush! v (str-concat "hi" "-"))
+      (let [s: str (vpop! v)]
+        (do
+          (set! v (vec str))
+          (print "str-pop=")
+          (println s)))
+      0)))
+
+(defn test-rc-pop [] -> i32
+  (let [a: (Rc i32) (rc 7)
+        w: (Weak i32) (downgrade a)
+        v: (Vec (Rc i32)) (vec (Rc i32))]
+    (do
+      (vpush! v a)
+      (vpush! v (rc-clone a))
+      (let [r: (Rc i32) (vpop! v)]
+        (do
+          (set! a (rc 0))
+          (set! v (vec (Rc i32)))
+          (print "rc-pop-live=")
+          (println (if (rc-is-null (upgrade w)) "dead" "alive"))))
+      (print "rc-pop-dead=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      0)))
+
+(defn test-node [] -> i32
+  (let [root: Node (Node 1 (vec Node))
+        a: Node (Node 2 (vec Node))
+        b: Node (Node 3 (vec Node))]
+    (do
+      (vpush! (field root children) a)
+      (vpush! (field root children) b)
+      (print "node-len=")
+      (println (vlen (field root children)))
+      (let [p: Node (vpop! (field root children))]
+        (do
+          (print "node-pop=")
+          (println (field p value))))
+      0)))
+
+(defn test-empty [] -> i32
+  (let [e: (Vec (Box i32)) (vec (Box i32))]
+    (do
+      (print "empty-len=")
+      (println (vlen e))
+      0)))
+
+(defn main [] -> i32
+  (do
+    (test-points)
+    (test-label)
+    (test-boxes)
+    (test-nested)
+    (test-reuse)
+    (test-str-pop)
+    (test-rc-pop)
+    (test-node)
+    (test-empty)
+    0))

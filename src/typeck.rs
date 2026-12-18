@@ -140,6 +140,8 @@ pub enum TypeError {
     MoveOutOfRef(Span),
     #[error("cannot move {0:?} while it is borrowed")]
     MoveWhileBorrowed(String, Span),
+    #[error("cannot mutate {0:?} while it is borrowed")]
+    MutateWhileBorrowed(String, Span),
     #[error("cannot assign to {0:?} while it is borrowed")]
     AssignWhileBorrowed(String, Span),
     #[error("reference to {local:?} would outlive the borrowed local")]
@@ -148,6 +150,10 @@ pub enum TypeError {
     BorrowShadowed(String, Span),
     #[error("main must have signature [] -> i32, found {found}")]
     InvalidMainSignature { found: String, span: Span },
+    #[error("vget cannot copy move element {0}; use vpop! or vget-ref")]
+    VecGetMoveElem(Type, Span),
+    #[error("vget-ref requires a local Vec variable, not a temporary expression")]
+    VecGetRefTemporary(Span),
     #[error("missing main function")]
     NoMain,
 }
@@ -203,10 +209,13 @@ impl TypeError {
             | TypeError::CannotReturnRef(s)
             | TypeError::MoveOutOfRef(s)
             | TypeError::MoveWhileBorrowed(_, s)
+            | TypeError::MutateWhileBorrowed(_, s)
             | TypeError::AssignWhileBorrowed(_, s)
             | TypeError::RefOutlivesSource { span: s, .. }
             | TypeError::BorrowShadowed(_, s)
-            | TypeError::InvalidMainSignature { span: s, .. } => Some(*s),
+            | TypeError::InvalidMainSignature { span: s, .. }
+            | TypeError::VecGetMoveElem(_, s)
+            | TypeError::VecGetRefTemporary(s) => Some(*s),
             TypeError::NoMain => None,
         }
     }
@@ -401,6 +410,21 @@ fn contains_array(ty: &Type) -> bool {
             contains_array(inner)
         }
         Type::Vec { elem } => contains_array(elem),
+        _ => false,
+    }
+}
+
+/// Whether `ty` contains any generic type parameter name, including inside
+/// wrapper constructors.
+fn contains_type_param(ty: &Type, type_params: &HashSet<String>) -> bool {
+    match ty {
+        Type::Named(n) => type_params.contains(n),
+        Type::Array { elem, .. }
+        | Type::Ref(elem)
+        | Type::Box(elem)
+        | Type::Vec { elem }
+        | Type::Rc(elem)
+        | Type::Weak(elem) => contains_type_param(elem, type_params),
         _ => false,
     }
 }
@@ -1135,7 +1159,11 @@ impl TypeCk {
                 self.resolve_type_with_params(inner, span, type_params)
             }
             Type::Vec { elem } => {
-                if !elem.is_vec_elem_allowed() {
+                // Generic templates cannot store a type parameter directly in
+                // a Vec element: concrete substitution could otherwise smuggle
+                // in a move/unsupported element type. Concrete Named elements
+                // such as `(Vec Point)` remain allowed.
+                if !elem.is_vec_elem_allowed() || contains_type_param(elem, type_params) {
                     return Err(TypeError::BadOperand {
                         op: "Vec".into(),
                         ty: elem.as_ref().clone(),
@@ -1483,7 +1511,7 @@ impl TypeCk {
             }
             ExprKind::Call { callee, args } => {
                 let ty = self.check_call(callee, args, env, borrows, span)?;
-                if callee == "borrow"
+                if (callee == "borrow" || callee == "vget-ref")
                     && matches!(ty, Type::Ref(_))
                     && let Some(ExprKind::Var(name)) = args.first().map(|a| &a.kind)
                 {
@@ -1950,10 +1978,24 @@ impl TypeCk {
                         span: a_span,
                     });
                 };
+                reject_mutate_while_borrowed(&args[0], borrows, a_span)?;
                 let v_span = args[1].span;
                 let vt = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
                 expect(&elem, &vt, v_span)?;
                 Ok(Type::Unit)
+            }
+            Operands::VecPop => {
+                let a_span = args[0].span;
+                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                let Type::Vec { elem } = at else {
+                    return Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: at,
+                        span: a_span,
+                    });
+                };
+                reject_mutate_while_borrowed(&args[0], borrows, a_span)?;
+                Ok(*elem)
             }
             Operands::VecGet => {
                 let a_span = args[0].span;
@@ -1965,10 +2007,38 @@ impl TypeCk {
                         span: a_span,
                     });
                 };
+                if is_move_type(&elem) {
+                    return Err(TypeError::VecGetMoveElem((*elem).clone(), a_span));
+                }
                 let i_span = args[1].span;
                 let it = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
                 expect(&Type::I32, &it, i_span)?;
                 Ok(*elem)
+            }
+            Operands::VecGetRef => {
+                let a_span = args[0].span;
+                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                let Type::Vec { elem } = at else {
+                    return Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: at,
+                        span: a_span,
+                    });
+                };
+                if !matches!(args[0].kind, ExprKind::Var(_)) {
+                    return Err(TypeError::VecGetRefTemporary(a_span));
+                }
+                let i_span = args[1].span;
+                let it = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
+                expect(&Type::I32, &it, i_span)?;
+                match *elem {
+                    elem @ Type::Named(_) => Ok(Type::Ref(Box::new(elem))),
+                    other => Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: other,
+                        span: a_span,
+                    }),
+                }
             }
             Operands::VecLen => {
                 let a_span = args[0].span;
@@ -2188,11 +2258,11 @@ impl TypeCk {
             })
             .collect();
         for p in &params {
-            validate_array_type_positions(&p.ty, p.span)?;
+            self.resolve_type(&p.ty, p.span)?;
             reject_unit_value_type(&p.ty, p.span, "a parameter type")?;
         }
         let ret = subst_type(&g.ret, subst);
-        validate_array_type_positions(&ret, g.span)?;
+        self.resolve_type(&ret, g.span)?;
         reject_ref_return(&ret, g.span)?;
         let mut body = g.body.clone();
         subst_expr(&mut body, subst);
@@ -2419,6 +2489,30 @@ fn expect(expected: &Type, found: &Type, span: Span) -> Result<(), TypeError> {
     }
 }
 
+/// Root local of a place expression (`Var` or a `Field` chain rooted at one).
+fn root_local_name(place: &Expr) -> Option<&str> {
+    match &place.kind {
+        ExprKind::Var(name) => Some(name.as_str()),
+        ExprKind::Field { base, .. } => root_local_name(base),
+        _ => None,
+    }
+}
+
+/// Reject mutating a Vec (push/pop can reallocate or shrink) while its root
+/// local is borrowed by a live `Ref`/`vget-ref` token.
+fn reject_mutate_while_borrowed(
+    place: &Expr,
+    borrows: &BorrowCtx,
+    span: Span,
+) -> Result<(), TypeError> {
+    if let Some(root) = root_local_name(place)
+        && borrows.is_source_borrowed(root)
+    {
+        return Err(TypeError::MutateWhileBorrowed(root.to_string(), span));
+    }
+    Ok(())
+}
+
 /// Conservatively mark the root local of a place expression as moved after a
 /// move-type field is taken out of it. Rejects the move if that local is
 /// currently borrowed.
@@ -2507,14 +2601,37 @@ mod tests {
     }
 
     #[test]
-    fn vec_elements_reject_move_nested_and_unit_types() {
-        let cases = [
+    fn vec_elements_allow_move_nested_and_reject_invalid_types() {
+        for (label, ty) in [
             ("box", "(Box i32)"),
+            ("box-point", "(Box Point)"),
             ("named", "Point"),
+            ("vec", "(Vec i32)"),
+            ("vec-point", "(Vec Point)"),
+        ] {
+            let src = format!(
+                r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec {ty}) (vec {ty})]
+    0))
+"#
+            );
+            assert!(
+                check_src(&src).is_ok(),
+                "{label}: Vec element {ty} should be allowed: {src}"
+            );
+        }
+
+        let cases = [
             ("ref", "(Ref Point)"),
             ("array", "(Array i32 2)"),
             ("unit", "unit"),
-            ("vec", "(Vec i32)"),
+            ("box-unit", "(Box unit)"),
+            ("box-array", "(Box (Array i32 2))"),
+            ("box-ref", "(Box (Ref Point))"),
+            ("box-weak", "(Box (Weak i32))"),
+            ("vec-unit", "(Vec unit)"),
         ];
         for (label, ty) in cases {
             let src = format!(
@@ -2534,7 +2651,7 @@ mod tests {
 
         let ctor = r#"
 (defn main [] -> i32
-  (let [v: (Vec i32) (vec (Box i32))]
+  (let [v: (Vec i32) (vec (Box unit))]
     0))
 "#;
         match check_src(ctor).expect_err("invalid vec constructor elem") {
@@ -2552,30 +2669,49 @@ mod tests {
             "unexpected error {err:?}"
         );
 
-        let field = r#"
-(struct Point [x: i32])
-(struct Bad [items: (Vec (Box i32))])
+        let generic_box = r#"
+(defn f [T] [v: (Vec (Box T))] -> i32 0)
 (defn main [] -> i32 0)
 "#;
+        let err = check_src(generic_box).expect_err("generic Vec Box T");
         assert!(
-            matches!(
-                check_src(field).expect_err("struct field Vec Box"),
-                TypeError::BadAdtField(_, _)
-            ),
-            "struct field should reject Vec Box via BadAdtField"
+            matches!(err, TypeError::BadOperand { .. }),
+            "unexpected error {err:?}"
         );
 
-        let payload = r#"
+        let adt = r#"
 (struct Point [x: i32])
-(enum Bad None Boxed (Vec Point))
+(struct WithVec [items: (Vec Point)])
+(struct WithBoxVec [items: (Vec (Box i32))])
+(struct Node [value: i32, children: (Vec Node)])
+(enum Maybe None Items (Vec Point))
+(defn main [] -> i32 0)
+"#;
+        assert!(
+            check_src(adt).is_ok(),
+            "Vec Named/Box/recursive Named should be allowed in ADT fields"
+        );
+
+        let field = r#"
+(struct Bad [items: (Vec unit)])
 (defn main [] -> i32 0)
 "#;
         assert!(
             matches!(
-                check_src(payload).expect_err("enum payload Vec Point"),
+                check_src(field).expect_err("struct field Vec unit"),
                 TypeError::BadAdtField(_, _)
             ),
-            "enum payload should reject Vec Point via BadAdtField"
+            "struct field should reject Vec unit via BadAdtField"
+        );
+
+        let constructor_vec = r#"
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    0))
+"#;
+        assert!(
+            check_src(constructor_vec).is_err(),
+            "undefined Point should still be rejected"
         );
     }
 
@@ -2588,7 +2724,10 @@ mod tests {
             "(Weak Point)",
             "(Rc (Box Point))",
             "(Rc (Rc Point))",
+            "(Rc (Vec Point))",
             "(Weak (Vec i32))",
+            "(Weak (Vec Point))",
+            "(Box (Vec i32))",
         ] {
             let src = format!(
                 r#"
@@ -2699,6 +2838,267 @@ mod tests {
             ),
             "VecNew should reject invalid Rc inner via BadOperand"
         );
+    }
+
+    #[test]
+    fn vget_rejects_move_elements() {
+        let cases = [
+            (
+                "named",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1))
+      (vget v 0))))
+"#,
+                "Point",
+            ),
+            (
+                "box",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec (Box i32)) (vec (Box i32))]
+    (do
+      (vpush! v (box 1))
+      (vget v 0))))
+"#,
+                "(Box i32)",
+            ),
+            (
+                "vec",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec (Vec i32)) (vec (Vec i32))]
+    (do
+      (vpush! v (vec i32))
+      (vget v 0))))
+"#,
+                "(Vec i32)",
+            ),
+        ];
+        for (label, src, displayed) in cases {
+            match check_src(src).expect_err(label) {
+                TypeError::VecGetMoveElem(ty, span) => {
+                    assert_eq!(ty.to_string(), displayed, "{label}");
+                    assert!(span.end > span.start, "{label}: empty span");
+                }
+                other => panic!("{label}: expected VecGetMoveElem, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn vpop_and_vget_ref_typecheck() {
+        let ok_cases = [
+            r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 7)
+      (vpop! v))))
+"#,
+            r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1 2))
+      (let [r1: (Ref Point) (vget-ref v 0)
+            r2: (Ref Point) (vget-ref v 0)]
+        (do
+          (vlen v)
+          (+ (field r1 x) (field r2 y)))))))
+"#,
+            r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1 2))
+      (vpush! v (Point (field (vget-ref v 0) x) 3))
+      (vlen v))))
+"#,
+            r#"
+(struct Node [value: i32, children: (Vec Node)])
+(defn main [] -> i32
+  (let [n: Node (Node 1 (vec Node))
+        c: Node (Node 2 (vec Node))]
+    (do
+      (vpush! (field n children) c)
+      (let [p: Node (vpop! (field n children))]
+        (field p value)))))
+"#,
+            r#"
+(struct Point [x: i32])
+(defn id [T] [x: T] -> T x)
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [w: (Vec Point) (id v)]
+      (vlen w))))
+"#,
+        ];
+        for src in ok_cases {
+            assert!(check_src(src).is_ok(), "src should typecheck: {src}");
+        }
+
+        let non_named = r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget-ref v 0)))
+"#;
+        match check_src(non_named).expect_err("vget-ref non-Named") {
+            TypeError::BadOperand { op, ty, .. } => {
+                assert_eq!(op, "vget-ref");
+                assert_eq!(ty.to_string(), "i32");
+            }
+            other => panic!("expected BadOperand, got {other:?}"),
+        }
+
+        let temp = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (vget-ref (vec Point) 0)))
+"#;
+        assert!(
+            matches!(
+                check_src(temp).expect_err("vget-ref temporary"),
+                TypeError::VecGetRefTemporary(_)
+            ),
+            "temporary Vec should be rejected"
+        );
+
+        let moved = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)
+        t: (Vec Point) v]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (field r x))))
+"#;
+        assert!(
+            matches!(
+                check_src(moved).expect_err("vget-ref moved Vec"),
+                TypeError::UseAfterMove(_, _)
+            ),
+            "moved Vec should be rejected"
+        );
+
+        let escape = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [r: (Ref Point)
+        (let [v: (Vec Point) (vec Point)]
+          (vget-ref v 0))]
+    (field r x)))
+"#;
+        match check_src(escape).expect_err("vget-ref escape") {
+            TypeError::RefOutlivesSource { local, .. } => assert_eq!(local, "v"),
+            other => panic!("expected RefOutlivesSource, got {other:?}"),
+        }
+
+        let move_while_borrowed = r#"
+(struct Point [x: i32])
+(defn take [v: (Vec Point)] -> i32
+  (vlen v))
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (do
+        (take v)
+        (field r x)))))
+"#;
+        assert!(
+            matches!(
+                check_src(move_while_borrowed).expect_err("move borrowed Vec"),
+                TypeError::MoveWhileBorrowed(_, _)
+            ),
+            "moving Vec while vget-ref is live should be rejected"
+        );
+
+        let set_while_borrowed = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (do
+        (set! v (vec Point))
+        (field r x)))))
+"#;
+        assert!(
+            matches!(
+                check_src(set_while_borrowed).expect_err("assign borrowed Vec"),
+                TypeError::AssignWhileBorrowed(_, _)
+            ),
+            "assigning Vec while vget-ref is live should be rejected"
+        );
+
+        let shadow_while_borrowed = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (let [v: (Vec Point) (vec Point)]
+        (field r x)))))
+"#;
+        assert!(
+            matches!(
+                check_src(shadow_while_borrowed).expect_err("shadow borrowed Vec"),
+                TypeError::BorrowShadowed(_, _)
+            ),
+            "shadowing Vec while vget-ref is live should be rejected"
+        );
+
+        for (label, src) in [
+            (
+                "vpush",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (do
+        (vpush! v (Point 3 4))
+        (field r x)))))
+"#,
+            ),
+            (
+                "vpop",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (let [r: (Ref Point) (vget-ref v 0)]
+      (do
+        (vpop! v)
+        (field r x)))))
+"#,
+            ),
+        ] {
+            match check_src(src).expect_err(label) {
+                TypeError::MutateWhileBorrowed(name, span) => {
+                    assert_eq!(name, "v", "{label}");
+                    assert!(span.end > span.start, "{label}: empty span");
+                }
+                other => panic!("{label}: expected MutateWhileBorrowed, got {other:?}"),
+            }
+        }
+
+        let field_root = r#"
+(struct Holder [v: (Vec i32)])
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec i32))]
+    (let [r: (Ref Holder) (borrow h)]
+      (do
+        (vpush! (field h v) 1)
+        (vlen (field h v))))))
+"#;
+        match check_src(field_root).expect_err("mutate field of borrowed root") {
+            TypeError::MutateWhileBorrowed(name, _) => assert_eq!(name, "h"),
+            other => panic!("expected MutateWhileBorrowed, got {other:?}"),
+        }
     }
 
     #[test]

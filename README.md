@@ -43,7 +43,7 @@ ok: f64 cmp
 | `(Array T N)` | 固定長配列（要素は `i32` / `i64` / `f32` / `f64` / `bool`。関数・trait/impl メソッド・ジェネリクスの引数/戻り値可。値渡しの Copy で、`let` / `set!` / 引数 / 戻り値は要素をコピーし、呼び出し先の `aset!` は呼び出し元に影響しない。`extern "C"` / ADT フィールド・ペイロード / `Box`・`Rc`・`Weak`・`Vec` の要素型は不可） |
 | 名前付き型 | `struct` / `enum`（フィールド・ペイロードは数値 / `bool` / `str` / `Box` / `Rc` / `Weak` / `Vec`）。値渡しでムーブ |
 | `(Box T)` | 一意所有のヒープ箱。`(box e)` / `(unbox e)`。ムーブのみ。再帰 ADT 可（`(Box SelfName)`） |
-| `(Vec T)` | 一意所有の動的配列。要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`（Rc/Weak の内側は数値・`bool`・`str`・`Named`・`Box`・`Rc`・`Vec`。`unit` / `Array` / `Ref` / ネスト `Weak` は不可）。`(vec T)` / `vpush!` / `vget` / `vlen`。直接の `Box` / `Named` / `Vec` 等の要素は未対応 |
+| `(Vec T)` | 一意所有の動的配列。要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `Named` / `(Box T)` / `(Rc T)` / `(Weak T)` / `(Vec T)`（`Box`/`Rc`/`Weak` の内側は payload-safe な型: 数値・`bool`・`str`・`Named`・`Box`・`Rc`・`Vec`。`unit` / `Array` / `Ref` / ネスト `Weak` は不可。`(Vec T)` の要素にジェネリクス型パラメータは不可）。`(vec T)` / `vpush!` / `vpop!` / `vget`（Copy 要素のみ）/ `vget-ref`（ローカル `Vec<Named>` の要素を借用）/ `vlen` |
 | `(Rc T)` | 共有所有。`(rc e)` / `(rc-clone e)` / `(rc-is-null e)`。ロード時 retain |
 | `(Weak T)` | 弱参照。`(downgrade rc)` / `(upgrade w)`（死んでいれば null Rc） |
 | `(Ref T)`（表示は `&T`） | 共有借用。パーサが受け付けるのは `(Ref T)` のみで、`&T` は表示専用。LLVM 上は `T` へのポインタ。`(borrow x)`（ローカル変数）で生成。関数引数可 |
@@ -54,16 +54,19 @@ ok: f64 cmp
 - `struct` / `enum`（`Named`）、`(Box T)`、`(Vec T)` は **ムーブ**（消費時に alloca を zero し、スコープ終端 drop と二重解放しない）
 - `(set! x v)` は旧値を drop して再束縛（ムーブ済みフラグもクリア）
 - `(borrow x)` で共有借用 `(Ref T)`（表示は `&T`、ムーブしない）。`(field e f)` はローカル/`(Ref T)` を GEP。関数引数に `(Ref T)` 可。一時的な `(borrow x)` はその式・呼び出しの間だけ有効で、`let` 束縛した `(Ref T)` はスコープ終端まで借用を保持する（エイリアスは同じ借用トークンを共有）
+- `(vget-ref v i)` はローカル `Vec<Named>` の要素を `(Ref Named)` としてその場で借用し、`v` に同じ借用トークンを発行する（一時式や非 `Named` 要素は拒否）。借用中は `vlen` などの読み取りは可、再確保/縮小を伴う `vpush!` / `vpop!` は `MutateWhileBorrowed` で拒否され、`v` のムーブ / `set!` / shadow も既存の借用規則で拒否される
+- `(vpop! v)` は末尾要素を所有権ごと取り出す（ムーブ要素も可、空 Vec は実行時 abort）。`(vget v i)` は Copy 要素専用で、`Named` / `Box` / `Vec` のようなムーブ要素には `VecGetMoveElem` エラーで `vpop!` / `vget-ref` を案内する
 - **関数から `(Ref T)` は返せない**。`(Ref T)` を ADT フィールド／グローバルには置けない → 「呼び出しを超えて参照を延命できない」を制限付きで保証
 - **`str`**（`risp_str_*`）と **`(Rc T)`**（`risp_rc_*`）は参照カウント。payload drop は strong==0 時に codegen が `emit_drop`
 - **`str` の比較**は `=` / `!=` による内容比較（`risp_str_eq`）のみ。`<` などの順序比較は拒否される。実行時に NUL 終端されるため `\0` エスケープは不可
-- **`(Box T)`** / **`(Vec T)`** は一意ヒープ。Vec は要素型ごとのサイズを持ち、`str` / `Rc` / `Weak` 要素は `vget` で retain、Vec の drop で順に release する。再帰 enum（`(Cons (Box List))`）は Named 向け drop 関数でコンパイル時再帰を回避
+- **`(Box T)`** / **`(Vec T)`** は一意ヒープ。Vec は要素型ごとのサイズを持ち、`str` / `Rc` / `Weak` 要素は `vget` で retain、Vec の drop で全要素（`Named` / `Box` / `Vec` なら所有権ごと drop 関数を再帰呼び出し）を release してから raw buffer を解放する。`vpop!` は所有権を移してスロットを zero する。再帰 enum（`(Cons (Box List))`）や再帰 `(struct Node [children: (Vec Node)])` は Named 向け drop 関数でコンパイル時再帰を回避
 - codegen: `needs_drop` / `emit_drop` / `emit_retain` / `store_owned` / `load_owned`（Move=take / Place=観測）
 
 ### 型・名前検証と実行時チェック
 
 - 予約名（組み込み・特殊形式・型キーワード・`__`/`risp_` 接頭辞）は定義名・trait/impl メソッド名に使えない
 - `unit` は値の位置（関数引数、`let` 束縛、ADT フィールド/ペイロード、ラッパーの内側、ジェネリクス型引数、trait impl 対象）で拒否される。戻り値・式の結果としては使用可
+- `Vec` の要素型は `Type::is_vec_elem_allowed` で検証する（`unit` / `Array` / `Ref` / 不正な `Box`/`Rc`/`Weak` ペイロードは拒否）。ジェネリクスの型テンプレートでは `(Vec T)` のように型パラメータを含む要素を拒否し、単相化後の具体的な引数・戻り値型も再検証する
 - 引数・フィールド・variant の重複名を拒否。struct/enum の型宣言は先に登録されるため、許可されたラッパー経由で後方宣言の型を参照できる（前方参照）
 - enum ペイロードは省略形（プリミティブ型キーワード / `(` で始まるラッパー型）と明示形 `Variant: Type` に対応。bare Named 型は直接置けず Box/Rc/Weak で包む必要があり、`A: Point` は `ADT field/payload type` エラーになる。省略形で bare 識別子は次 variant 扱いのため `(enum E A Point)` は 2 つの unit variant
 - `main` は `[] -> i32` 必須。違反時は実際のシグネチャを含む診断を出す
@@ -136,11 +139,13 @@ ok: f64 cmp
   Just: (Box Point))
 (struct Point [x: i32, y: i32])
 
-;; Vec（一意所有。要素は i32/i64/f32/f64/bool/str/(Rc T)/(Weak T)）
+;; Vec（一意所有。要素は i32/i64/f32/f64/bool/str/Named/(Box T)/(Rc T)/(Weak T)/(Vec T)）
 (let [v: (Vec i32) (vec i32)]
   (do
     (vpush! v 1)
-    (vget v 0)))
+    (vpush! v 2)
+    (let [last: i32 (vpop! v)]
+      (+ last (vget v 0)))))
 
 ;; Rc / Weak
 (let [a: (Rc i32) (rc 1)]
@@ -242,7 +247,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | 配列 | `(array T ...)` / `aget` / `aset!` / `alen`（`(Array T N)` は関数・trait/impl・ジェネリクスの引数/戻り値可。値渡しでコピー。`extern "C"` / ADT / `Box` / `Rc` / `Weak` / `Vec` の要素型は不可） |
 | ADT | `(struct Name [f: T ...])` / `(enum Name V ...)`（省略形 `V T` と明示形 `V: T`。`(enum E A Point)` は unit variant 2 つ）/ `(field e f)` / `(match e ...)`（`str` / `Box` / `Rc` / `Weak` / `Vec` 可。Named は直接置けず `Box`/`Rc`/`Weak` 経由） |
 | Box | `(box e)` / `(unbox e)`（一意ヒープ。`(Box T)`） |
-| Vec | `(vec T)` / `vpush!` / `vget` / `vlen`（要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`。Rc/Weak の内側は payload-safe な型（数値/`bool`/`str`/`Named`/`Box`/`Rc`/`Vec`）のみ。ムーブ型。直接の `Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` 要素は未対応） |
+| Vec | `(vec T)` / `vpush!` / `vpop!` / `vget` / `vget-ref` / `vlen`（要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `Named` / `(Box T)` / `(Rc T)` / `(Weak T)` / `(Vec T)`。`Box`/`Rc`/`Weak` の内側は payload-safe な型（数値/`bool`/`str`/`Named`/`Box`/`Rc`/`Vec`）のみで、`unit`/`Array`/`Ref`/ネスト `Weak` は不可。ムーブ型。`vget` は Copy 要素専用、`vpop!` は所有権移転（空 pop は実行時 abort）、`vget-ref` はローカル `Vec<Named>` の要素を `(Ref Named)` で借用） |
 | Rc / Weak | `(rc e)` / `rc-clone` / `downgrade` / `upgrade` / `rc-is-null` |
 | 所有権 | `(borrow x)` → `(Ref T)`（表示は `&T`。関数引数可・戻り値不可）。ムーブ後の再利用は型エラー |
 | trait | `(trait Name (method [self ...] -> T)*)` / `(impl Name for T ...)`（静的ディスパッチ。先頭引数は bare `self` 可） |
@@ -340,7 +345,7 @@ cargo test                           # unit + 全統合テスト
 cargo test --test examples           # e2e のみ（examples/*.rsp をビルド・実行・出力検証）
 cargo test --test repl               # piped REPL の統合テスト
 cargo test --test modules            # モジュール解決・検索パスの統合テスト
-cargo test --test runtime_checks     # 配列境界・演算・キャストの実行時検査
+cargo test --test runtime_checks     # 配列境界・Vec 空 pop・演算・キャストの実行時検査
 cargo test --test determinism        # risp emit-llvm の決定性
 ```
 
@@ -414,11 +419,11 @@ cargo run -- run examples/hello.rsp
 ### Phase 5 — Nice to have
 - [x] 所有権・借用検査（Named / Box / Vec ムーブ + take-on-move codegen。`(borrow)` / Ref 引数。戻り値・ADT への Ref は禁止）
 - [x] `emit_drop` 一般化・ADT の `str` / `Box`・再帰 enum・本物の `(Ref T)`（表示は `&T`）ポインタ
-- [x] `(Rc T)` / `(Weak T)` / `(Vec T)`（ランタイム `risp_rc_*` / generic `risp_vec_*`。Vec 要素は数値・`bool`・`str`・`Rc`/`Weak`）
+- [x] `(Rc T)` / `(Weak T)` / `(Vec T)`（ランタイム `risp_rc_*` / generic `risp_vec_*`。Vec 要素は数値・`bool`・`str`・`Rc`/`Weak` に加え `Named`/`Box`/`Vec` と `vpop!`/`vget-ref` に対応）
 - [x] FFI（`(extern "C" …)`）
 - [x] 名前・型検証の強化（予約名・unit 値位置・重複引数・前方参照・`main` シグネチャ）
 - [x] 実行時安全性（配列境界・除算オーバーフロー・飽和キャスト）
-- [x] `Vec` の要素型拡張（`i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`。Rc/Weak の内側は payload-safe な型のみ。`Box` / `Named` / `Vec` の直接要素は将来の `vpop!` / `vget-ref` API が必要）
+- [x] `Vec` の要素型拡張（`i32` / `i64` / `f32` / `f64` / `bool` / `str` / `Named` / `(Box T)` / `(Rc T)` / `(Weak T)` / `(Vec T)`。`Box`/`Rc`/`Weak` の内側は payload-safe な型のみ。ムーブ要素向けに `vpop!` / `vget-ref` を追加、`vget` は Copy 要素専用、借用中の `vpush!`/`vpop!` は拒否）
 - [x] モジュール検索パスの拡張（`-I/--include` / `RISP_PATH`、REPL import 対応）
 - [x] 再エクスポート（`(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)`。resolve 時エイリアスで推移的連鎖・REPL 対応）
 - [x] 固定長配列の関数 ABI（`[N x T]` 集約の値渡し・コピー意味論。引数/戻り値・trait/impl・ジェネリクス対応。`extern "C"` / ADT / ラッパー要素は不可）

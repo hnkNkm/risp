@@ -1,0 +1,11 @@
+; A vget-ref borrow cannot outlive the Vec local it borrows from.
+;;! error_at: 10:11
+;;! error_contains: reference to "v" would outlive the borrowed local
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [r: (Ref Point)
+        (let [v: (Vec Point) (vec Point)]
+          (vget-ref v 0))]
+    (field r x)))

@@ -62,8 +62,12 @@ pub enum Operands {
     Unbox,
     /// `Vec<T>` in `Ref` mode, `T` -> `unit`.
     VecPush,
-    /// `Vec<T>` in `Ref` mode, `i32` -> `T`.
+    /// `Vec<T>` in `Ref` mode -> `T` (ownership transfer).
+    VecPop,
+    /// `Vec<T>` in `Ref` mode, `i32` -> `T` (copy elements only; rejected for move elements).
     VecGet,
+    /// Local `Var` `Vec<Named>` in `Ref` mode, `i32` -> `&Named`.
+    VecGetRef,
     /// `Vec<T>` in `Ref` mode -> `i32`.
     VecLen,
     /// Any non-unit/array/ref/weak operand -> `Rc<T>`.
@@ -106,7 +110,9 @@ pub enum Lowering {
     Unbox,
     Borrow,
     VecPush,
+    VecPop,
     VecGet,
+    VecGetRef,
     VecLen,
     RcNew,
     RcClone,
@@ -263,10 +269,22 @@ pub const BUILTINS: &[Builtin] = &[
         lowering: Lowering::VecPush,
     },
     Builtin {
+        name: "vpop!",
+        arity: Arity::Exact(1),
+        operands: Operands::VecPop,
+        lowering: Lowering::VecPop,
+    },
+    Builtin {
         name: "vget",
         arity: Arity::Exact(2),
         operands: Operands::VecGet,
         lowering: Lowering::VecGet,
+    },
+    Builtin {
+        name: "vget-ref",
+        arity: Arity::Exact(2),
+        operands: Operands::VecGetRef,
+        lowering: Lowering::VecGetRef,
     },
     Builtin {
         name: "vlen",
@@ -361,6 +379,8 @@ mod tests {
         assert_eq!(lookup("println").unwrap().arity, Arity::Exact(1));
         assert_eq!(lookup("aget").unwrap().operands, Operands::ArrayGet);
         assert!(lookup("vpush!").is_some());
+        assert!(lookup("vpop!").is_some());
+        assert!(lookup("vget-ref").is_some());
         assert!(lookup("borrow").is_some());
         assert!(lookup("definitely-not-a-builtin").is_none());
         assert!(!is_builtin("if"));
