@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn risp_weak_from(payload: *mut c_void) -> *mut c_void;
     fn risp_weak_upgrade(payload: *mut c_void) -> *mut c_void;
     fn risp_weak_release(payload: *mut c_void);
+    fn risp_rc_null_fail();
 }
 
 pub fn run(options: ResolveOptions) -> Result<(), String> {
@@ -787,6 +788,7 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
     map("risp_weak_from", risp_weak_from as *const () as usize);
     map("risp_weak_upgrade", risp_weak_upgrade as *const () as usize);
     map("risp_weak_release", risp_weak_release as *const () as usize);
+    map("risp_rc_null_fail", risp_rc_null_fail as *const () as usize);
 }
 
 fn is_definition(src: &str) -> bool {

@@ -334,6 +334,12 @@ impl<'ctx> Codegen<'ctx> {
             self.module
                 .add_function("risp_weak_release", release_ty, None),
         );
+        let null_fail_ty = void_ty.fn_type(&[], false);
+        self.fns.insert(
+            "risp_rc_null_fail".into(),
+            self.module
+                .add_function("risp_rc_null_fail", null_fail_ty, None),
+        );
 
         // Declare + emit drop glue for recursive ADTs before user code.
         self.declare_drop_fns();
@@ -1651,6 +1657,10 @@ impl<'ctx> Codegen<'ctx> {
             ExprKind::BoxOf { expr } => Ok(Some(self.emit_box_of(expr)?)),
             ExprKind::VecNew { elem_ty } => Ok(Some(self.emit_vec_new(elem_ty)?)),
             ExprKind::Field { base, field } => Ok(Some(self.emit_field(base, field, mode)?)),
+            ExprKind::SetField { base, field, value } => {
+                self.emit_set_field(base, field, value)?;
+                Ok(None)
+            }
             ExprKind::Match { scrutinee, arms } => self.emit_match(scrutinee, arms, &ty),
             ExprKind::Call { callee, args } => self.emit_call(callee, args, &ty),
         }
@@ -1669,6 +1679,41 @@ impl<'ctx> Codegen<'ctx> {
         call.try_as_basic_value()
             .basic()
             .ok_or_else(|| CodegenError::Internal("vec_new".into()))
+    }
+
+    /// `(set-field! base field value)` — evaluate the target field pointer,
+    /// then the value, then drop the old field and store the new owned value.
+    fn emit_set_field(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        value: &Expr,
+    ) -> Result<(), CodegenError> {
+        let base_ty = Self::expr_ty(base)?.clone();
+        let Type::Named(name) = &base_ty else {
+            return Err(CodegenError::Internal(
+                "set-field! base is not a struct".into(),
+            ));
+        };
+        let sdef = self
+            .structs
+            .get(name)
+            .ok_or_else(|| CodegenError::Internal(format!("no struct {name}")))?
+            .clone();
+        let field_ty = sdef
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty.clone())
+            .ok_or_else(|| CodegenError::Internal(format!("no field {field}")))?;
+        let field_ptr = self
+            .emit_field_ptr(base, field)?
+            .ok_or_else(|| CodegenError::Internal("set-field! base is not a place".into()))?;
+        let v = self
+            .emit_expr(value)?
+            .ok_or_else(|| CodegenError::Internal("set-field! value".into()))?;
+        self.store_owned(field_ptr, v, &field_ty)?;
+        Ok(())
     }
 
     /// Return a pointer to the storage of a place expression (local `Var` or
@@ -1986,6 +2031,88 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_drop(v, &ty)?;
         }
         Ok(is_null)
+    }
+
+    /// Branch to the runtime null-Rc abort and continue in a fresh block when
+    /// `p` is non-null.
+    fn null_check_rc(&self, p: PointerValue<'ctx>) -> Result<(), CodegenError> {
+        let fv = self
+            .builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap();
+        let null_bb = self.context.append_basic_block(fv, "rc.null");
+        let cont_bb = self.context.append_basic_block(fv, "rc.nonnull");
+        let is_null = self
+            .builder
+            .build_is_null(p, "rc.isnull")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_conditional_branch(is_null, null_bb, cont_bb)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        self.builder.position_at_end(null_bb);
+        let fail = self.fns["risp_rc_null_fail"];
+        self.builder
+            .build_call(fail, &[], "rc.null.fail")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        self.builder
+            .build_unreachable()
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        self.builder.position_at_end(cont_bb);
+        Ok(())
+    }
+
+    /// `(rc-deref e)` — read the payload of an Rc (place or temporary).
+    /// Copy payloads are loaded, refcounted ones retained before dropping an
+    /// owned temporary outer Rc; a `Named` payload is borrowed in place as a
+    /// `Ref` and requires a local Rc place (enforced by typeck).
+    fn emit_rc_deref(&mut self, expr: &Expr) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        let rc_ty = Self::expr_ty(expr)?.clone();
+        let Type::Rc(inner) = rc_ty.clone() else {
+            return Err(CodegenError::Internal("rc-deref on non-Rc".into()));
+        };
+        let (rc_v, owned) = self.emit_place_arg(expr)?;
+        let p = rc_v.into_pointer_value();
+        self.null_check_rc(p)?;
+        match inner.as_ref() {
+            Type::Named(_) => {
+                if owned {
+                    return Err(CodegenError::Internal(
+                        "rc-deref named payload requires a local Rc place".into(),
+                    ));
+                }
+                // Rc pointers refer to the payload itself; the Ref is the same pointer.
+                Ok(p.into())
+            }
+            Type::I32
+            | Type::I64
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::Str
+            | Type::Rc(_) => {
+                let bt = self.llvm_basic(inner.as_ref());
+                let loaded = self
+                    .builder
+                    .build_load(bt, p, "rc.deref.payload")
+                    .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+                let result = if self.needs_drop(inner.as_ref()) && !is_move_type(inner.as_ref()) {
+                    self.emit_retain(loaded, inner.as_ref())?
+                } else {
+                    loaded
+                };
+                if owned {
+                    self.emit_drop(rc_v, &rc_ty)?;
+                }
+                Ok(result)
+            }
+            _ => Err(CodegenError::Internal(format!(
+                "rc-deref on unsupported payload {inner}"
+            ))),
+        }
     }
 
     fn emit_box_of(&mut self, expr: &Expr) -> Result<BasicValueEnum<'ctx>, CodegenError> {
@@ -2877,6 +3004,7 @@ impl<'ctx> Codegen<'ctx> {
             Lowering::RcDowngrade => Ok(Some(self.emit_downgrade(&args[0])?)),
             Lowering::RcUpgrade => Ok(Some(self.emit_upgrade(&args[0])?)),
             Lowering::RcIsNull => Ok(Some(self.emit_rc_is_null(&args[0])?.into())),
+            Lowering::RcDeref => Ok(Some(self.emit_rc_deref(&args[0])?)),
         }
     }
 

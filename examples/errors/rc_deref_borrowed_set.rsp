@@ -1,0 +1,12 @@
+; The Rc local cannot be reassigned while a Ref from rc-deref is live.
+;;! error_at: 11:7
+;;! error_contains: cannot assign to "r" while it is borrowed
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [r: (Rc Point) (rc (Point 1))
+        q: (Ref Point) (rc-deref r)]
+    (do
+      (set! r (rc (Point 2)))
+      (field q x))))

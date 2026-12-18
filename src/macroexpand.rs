@@ -177,6 +177,10 @@ fn expand_expr(
         }
         ExprKind::Cast { expr: inner, .. } => expand_expr(inner, macros, depth, hygiene)?,
         ExprKind::Set { value, .. } => expand_expr(value, macros, depth, hygiene)?,
+        ExprKind::SetField { base, value, .. } => {
+            expand_expr(base, macros, depth, hygiene)?;
+            expand_expr(value, macros, depth, hygiene)?;
+        }
         ExprKind::While { cond, body } => {
             expand_expr(cond, macros, depth, hygiene)?;
             expand_expr(body, macros, depth, hygiene)?;
@@ -317,6 +321,11 @@ fn instantiate_expr(
                 value: Box::new(instantiate_expr(value, arguments, scopes, hygiene)?),
             }
         }
+        ExprKind::SetField { base, field, value } => ExprKind::SetField {
+            base: Box::new(instantiate_expr(base, arguments, scopes, hygiene)?),
+            field: field.clone(),
+            value: Box::new(instantiate_expr(value, arguments, scopes, hygiene)?),
+        },
         ExprKind::While { cond, body } => ExprKind::While {
             cond: Box::new(instantiate_expr(cond, arguments, scopes, hygiene)?),
             body: Box::new(instantiate_expr(body, arguments, scopes, hygiene)?),
@@ -566,6 +575,11 @@ fn collect_expr_names(expr: &Expr, names: &mut HashSet<String>) {
         }
         ExprKind::Set { name, value } => {
             names.insert(name.clone());
+            collect_expr_names(value, names);
+        }
+        ExprKind::SetField { base, field, value } => {
+            collect_expr_names(base, names);
+            names.insert(field.clone());
             collect_expr_names(value, names);
         }
         ExprKind::While { cond, body } => {
@@ -979,5 +993,42 @@ mod tests {
         let err =
             expand_src("(defmacro recur [] (recur)) (defn main [] -> i32 (recur))").unwrap_err();
         assert!(matches!(err, MacroError::ExpansionLimit(_, _)));
+    }
+
+    #[test]
+    fn set_field_keeps_field_name_literal_under_macro_expansion() {
+        let prog = expand_ok(
+            r#"
+(defmacro set-x [p v] (set-field! p x v))
+(defmacro ignore-arg-as-field [x] (set-field! p x 1))
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 0 0)]
+    (do
+      (set-x p 5)
+      (ignore-arg-as-field 99)
+      (+ (field p x) (field p y)))))
+"#,
+        );
+        let body = main_body(&prog);
+        let ExprKind::Let { body: inner, .. } = &body.kind else {
+            panic!("expected let");
+        };
+        let ExprKind::Do(exprs) = &inner.kind else {
+            panic!("expected do");
+        };
+        let ExprKind::SetField { base, field, value } = &exprs[0].kind else {
+            panic!("expected set-field!");
+        };
+        assert!(matches!(&base.kind, ExprKind::Var(name) if name == "p"));
+        assert_eq!(field, "x");
+        assert!(matches!(&value.kind, ExprKind::Lit(Lit::Int(5, _))));
+
+        let ExprKind::SetField { base, field, value } = &exprs[1].kind else {
+            panic!("expected set-field!");
+        };
+        assert!(matches!(&base.kind, ExprKind::Var(name) if name == "p"));
+        assert_eq!(field, "x");
+        assert!(matches!(&value.kind, ExprKind::Lit(Lit::Int(1, _))));
     }
 }

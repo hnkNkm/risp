@@ -1,0 +1,7 @@
+; rc-deref cannot copy a move-type Box payload out of a shared Rc.
+;;! error_at: 7:15
+;;! error_contains: rc-deref cannot move payload type (Box i32) out of shared Rc
+
+(defn main [] -> i32
+  (let [b: (Rc (Box i32)) (rc (box 1))]
+    (rc-deref b)))

@@ -1,0 +1,9 @@
+; The new value must match the field type.
+;;! error_at: 9:21
+;;! error_contains: type mismatch: expected i32, found bool
+
+(struct Point [x: i32])
+
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (set-field! p x true)))

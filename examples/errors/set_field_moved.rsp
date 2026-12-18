@@ -1,0 +1,15 @@
+; A moved struct local cannot be updated.
+;;! error_at: 14:19
+;;! error_contains: use of moved value "p"
+
+(struct Point [x: i32])
+
+(defn take [p: Point] -> i32
+  (field p x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do
+      (take p)
+      (set-field! p x 2)
+      0)))

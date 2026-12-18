@@ -44,7 +44,7 @@ ok: f64 cmp
 | 名前付き型 | `struct` / `enum`（フィールド・ペイロードは数値 / `bool` / `str` / `Box` / `Rc` / `Weak` / `Vec`）。値渡しでムーブ |
 | `(Box T)` | 一意所有のヒープ箱。`(box e)` / `(unbox e)`。ムーブのみ。再帰 ADT 可（`(Box SelfName)`） |
 | `(Vec T)` | 一意所有の動的配列。要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `Named` / `(Box T)` / `(Rc T)` / `(Weak T)` / `(Vec T)`（`Box`/`Rc`/`Weak` の内側は payload-safe な型: 数値・`bool`・`str`・`Named`・`Box`・`Rc`・`Vec`。`unit` / `Array` / `Ref` / ネスト `Weak` は不可。`(Vec T)` の要素にジェネリクス型パラメータは不可）。`(vec T)` / `vpush!` / `vpop!` / `vget`（Copy 要素のみ）/ `vget-ref`（ローカル `Vec<Named>` の要素を借用）/ `vlen` |
-| `(Rc T)` | 共有所有。`(rc e)` / `(rc-clone e)` / `(rc-is-null e)`。ロード時 retain |
+| `(Rc T)` | 共有所有。`(rc e)` / `(rc-clone e)` / `(rc-deref e)` / `(rc-is-null e)`。ロード時 retain。`rc-deref` は Copy ペイロードをコピー、`str` / `(Rc U)` は retain して返し、`Named` ペイロードはローカル Rc 変数からのみ `(Ref T)` として借用する（`Box` / `Vec` ペイロードは `RcDerefMovePayload`、一時 Named は `RcDerefTemporary`、null Rc は実行時 abort） |
 | `(Weak T)` | 弱参照。`(downgrade rc)` / `(upgrade w)`（死んでいれば null Rc） |
 | `(Ref T)`（表示は `&T`） | 共有借用。パーサが受け付けるのは `(Ref T)` のみで、`&T` は表示専用。LLVM 上は `T` へのポインタ。`(borrow x)`（ローカル変数）で生成。関数引数可 |
 
@@ -53,6 +53,8 @@ ok: f64 cmp
 - 数値・`bool`・固定長配列・`str` / `(Rc T)` / `(Weak T)`（共有）・`unit` は **Copy**（使用してもムーブしない。`str`/`Rc`/`Weak` は retain）。固定長配列は LLVM の first-class aggregate `[N x T]` として値渡しされ、`let` / `set!` / 関数引数 / 戻り値で要素がコピーされる（参照を共有しない）
 - `struct` / `enum`（`Named`）、`(Box T)`、`(Vec T)` は **ムーブ**（消費時に alloca を zero し、スコープ終端 drop と二重解放しない）
 - `(set! x v)` は旧値を drop して再束縛（ムーブ済みフラグもクリア）
+- `(set-field! base field value)` はローカル struct プレース（`Var` / そこに根ざす `Field` 連鎖）のフィールドを更新し、ムーブ/drop 対象の旧値は drop、新値を所有権ごと格納する。base が一時式なら `SetFieldTemporary`、`Ref` / `Rc` や非 struct が対象なら `SetFieldTarget`。借用中のルートは `MutateWhileBorrowed` で拒否し、値を評価する間はルートを借用ガードして `set!` / move / shadow / 同一ルートへの `set-field!` / `vpush!` / `vpop!` を拒否する（Copy フィールドの読み取りは可）
+- `(rc-deref e)` は `(Rc T)` のペイロードを読む。Copy スカラー/`bool` はコピー、`str` / `(Rc U)` は inner を retain してから一時 outer Rc を drop、`Named` はローカル `Rc` 変数（厳密に `Var`）からのみ `(Ref Named)` として借用トークンを発行する。`Box` / `Vec` ペイロードはムーブせず `RcDerefMovePayload` で拒否。null Rc は `risp_rc_null_fail` で `rc-deref on null Rc` を出して abort
 - `(borrow x)` で共有借用 `(Ref T)`（表示は `&T`、ムーブしない）。`(field e f)` はローカル/`(Ref T)` を GEP。関数引数に `(Ref T)` 可。一時的な `(borrow x)` はその式・呼び出しの間だけ有効で、`let` 束縛した `(Ref T)` はスコープ終端まで借用を保持する（エイリアスは同じ借用トークンを共有）
 - `(vget-ref v i)` はローカル `Vec<Named>` の要素を `(Ref Named)` としてその場で借用し、`v` に同じ借用トークンを発行する（一時式や非 `Named` 要素は拒否）。借用中は `vlen` などの読み取りは可、再確保/縮小を伴う `vpush!` / `vpop!` は `MutateWhileBorrowed` で拒否され、`v` のムーブ / `set!` / shadow も既存の借用規則で拒否される
 - `(vpop! v)` は末尾要素を所有権ごと取り出す（ムーブ要素も可、空 Vec は実行時 abort）。`(vget v i)` は Copy 要素専用で、`Named` / `Box` / `Vec` のようなムーブ要素には `VecGetMoveElem` エラーで `vpop!` / `vget-ref` を案内する
@@ -71,7 +73,7 @@ ok: f64 cmp
 - enum ペイロードは省略形（プリミティブ型キーワード / `(` で始まるラッパー型）と明示形 `Variant: Type` に対応。bare Named 型は直接置けず Box/Rc/Weak で包む必要があり、`A: Point` は `ADT field/payload type` エラーになる。省略形で bare 識別子は次 variant 扱いのため `(enum E A Point)` は 2 つの unit variant
 - `main` は `[] -> i32` 必須。違反時は実際のシグネチャを含む診断を出す
 - ジェネリクスの単相化は型引数のネスト深さ 16 とインスタンス数 128 を上限とし、キャッシュキーとマングリングは決定的
-- 実行時チェック: 配列 `aget` / `aset!` は境界検査で違反時に abort、整数の `/` / `mod` はゼロ除算と `INT_MIN / -1` オーバーフローで abort、float→int キャストは飽和（NaN は 0、範囲外は clamp、それ以外は切り捨て）
+- 実行時チェック: 配列 `aget` / `aset!` は境界検査で違反時に abort、整数の `/` / `mod` はゼロ除算と `INT_MIN / -1` オーバーフローで abort、float→int キャストは飽和（NaN は 0、範囲外は clamp、それ以外は切り捨て）、`rc-deref` は null Rc で `risp runtime error: rc-deref on null Rc` を出して abort
 
 ### 構文
 
@@ -242,13 +244,13 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | 比較 | `<` `<=` `>` `>=` `=` `!=` |
 | 論理 | `and` `or` `not`（`and` / `or` は短絡評価） |
 | キャスト | `(as T e)`（数値型間） |
-| 代入 | `(set! name value)`（ローカル / 仮引数。型は Unit） |
+| 代入 | `(set! name value)`（ローカル / 仮引数。型は Unit）/ `(set-field! base field value)`（ローカル struct プレースのフィールド更新。field は bare ident のリテラル。型は Unit） |
 | ループ | `(while cond body)` / `(loop body)` / `(break)`（値は Unit） |
 | 配列 | `(array T ...)` / `aget` / `aset!` / `alen`（`(Array T N)` は関数・trait/impl・ジェネリクスの引数/戻り値可。値渡しでコピー。`extern "C"` / ADT / `Box` / `Rc` / `Weak` / `Vec` の要素型は不可） |
 | ADT | `(struct Name [f: T ...])` / `(enum Name V ...)`（省略形 `V T` と明示形 `V: T`。`(enum E A Point)` は unit variant 2 つ）/ `(field e f)` / `(match e ...)`（`str` / `Box` / `Rc` / `Weak` / `Vec` 可。Named は直接置けず `Box`/`Rc`/`Weak` 経由） |
 | Box | `(box e)` / `(unbox e)`（一意ヒープ。`(Box T)`） |
 | Vec | `(vec T)` / `vpush!` / `vpop!` / `vget` / `vget-ref` / `vlen`（要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `Named` / `(Box T)` / `(Rc T)` / `(Weak T)` / `(Vec T)`。`Box`/`Rc`/`Weak` の内側は payload-safe な型（数値/`bool`/`str`/`Named`/`Box`/`Rc`/`Vec`）のみで、`unit`/`Array`/`Ref`/ネスト `Weak` は不可。ムーブ型。`vget` は Copy 要素専用、`vpop!` は所有権移転（空 pop は実行時 abort）、`vget-ref` はローカル `Vec<Named>` の要素を `(Ref Named)` で借用） |
-| Rc / Weak | `(rc e)` / `rc-clone` / `downgrade` / `upgrade` / `rc-is-null` |
+| Rc / Weak | `(rc e)` / `rc-clone` / `rc-deref` / `downgrade` / `upgrade` / `rc-is-null` |
 | 所有権 | `(borrow x)` → `(Ref T)`（表示は `&T`。関数引数可・戻り値不可）。ムーブ後の再利用は型エラー |
 | trait | `(trait Name (method [self ...] -> T)*)` / `(impl Name for T ...)`（静的ディスパッチ。先頭引数は bare `self` 可） |
 | ジェネリクス | `(defn f [T] [x: T] -> T ...)` / `(defn f [T: Trait] [x: T] -> ...)`（呼び出し時に単相化。struct/enum は未対応） |

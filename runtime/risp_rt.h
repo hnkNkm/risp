@@ -126,6 +126,9 @@ void *risp_weak_upgrade(void *payload);
 /** Decrement weak; free block if strong==0 and weak==0. */
 void risp_weak_release(void *payload);
 
+/** Report `rc-deref` on a null Rc (e.g. a failed `upgrade`) to stderr and abort. */
+void risp_rc_null_fail(void);
+
 #ifdef __cplusplus
 }
 #endif

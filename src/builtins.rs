@@ -84,6 +84,9 @@ pub enum Operands {
     RcUpgrade,
     /// `Rc<T>` in `Ref` mode -> `bool`.
     RcIsNull,
+    /// `(Rc T)` (place or temporary) -> `T` (Copy copy, refcounted retain, or
+    /// local `Named` payload borrowed as `&Named`); move payloads are rejected.
+    RcDeref,
     /// A `Var` expression checked in `Ref` mode; must be `Named` -> `&Named`.
     Borrow,
 }
@@ -124,6 +127,7 @@ pub enum Lowering {
     RcDowngrade,
     RcUpgrade,
     RcIsNull,
+    RcDeref,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -334,6 +338,12 @@ pub const BUILTINS: &[Builtin] = &[
         lowering: Lowering::RcIsNull,
     },
     Builtin {
+        name: "rc-deref",
+        arity: Arity::Exact(1),
+        operands: Operands::RcDeref,
+        lowering: Lowering::RcDeref,
+    },
+    Builtin {
         name: "borrow",
         arity: Arity::Exact(1),
         operands: Operands::Borrow,
@@ -343,9 +353,31 @@ pub const BUILTINS: &[Builtin] = &[
 
 /// Parser-recognized form heads (expression and top-level).
 pub const SPECIAL_FORMS: &[&str] = &[
-    "if", "let", "do", "as", "set!", "while", "loop", "break", "array", "box", "vec", "field",
-    "match", "defn", "def", "struct", "enum", "extern", "trait", "impl", "defmacro", "module",
-    "import", "reexport",
+    "if",
+    "let",
+    "do",
+    "as",
+    "set!",
+    "set-field!",
+    "while",
+    "loop",
+    "break",
+    "array",
+    "box",
+    "vec",
+    "field",
+    "match",
+    "defn",
+    "def",
+    "struct",
+    "enum",
+    "extern",
+    "trait",
+    "impl",
+    "defmacro",
+    "module",
+    "import",
+    "reexport",
 ];
 
 /// Type keywords and type-constructor heads recognized by the parser.
@@ -396,8 +428,13 @@ mod tests {
         assert!(lookup("vpop!").is_some());
         assert!(lookup("vget-ref").is_some());
         assert!(lookup("borrow").is_some());
+        assert_eq!(lookup("rc-deref").unwrap().arity, Arity::Exact(1));
+        assert_eq!(lookup("rc-deref").unwrap().operands, Operands::RcDeref);
+        assert_eq!(lookup("rc-deref").unwrap().lowering, Lowering::RcDeref);
         assert!(lookup("definitely-not-a-builtin").is_none());
         assert!(!is_builtin("if"));
+        assert!(!is_builtin("set-field!"));
+        assert!(is_special_form("set-field!"));
         assert!(is_builtin("rc-is-null"));
     }
 
@@ -432,9 +469,31 @@ mod tests {
     #[test]
     fn special_form_checks() {
         for form in [
-            "if", "let", "do", "as", "set!", "while", "loop", "break", "array", "box", "vec",
-            "field", "match", "defn", "def", "struct", "enum", "extern", "trait", "impl",
-            "defmacro", "module", "import", "reexport",
+            "if",
+            "let",
+            "do",
+            "as",
+            "set!",
+            "set-field!",
+            "while",
+            "loop",
+            "break",
+            "array",
+            "box",
+            "vec",
+            "field",
+            "match",
+            "defn",
+            "def",
+            "struct",
+            "enum",
+            "extern",
+            "trait",
+            "impl",
+            "defmacro",
+            "module",
+            "import",
+            "reexport",
         ] {
             assert!(is_special_form(form), "{form} should be a special form");
         }
