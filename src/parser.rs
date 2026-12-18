@@ -18,6 +18,16 @@ pub enum ParseError {
         found: String,
         at: usize,
     },
+    #[error(
+        "unexpected extra payload token {found} after shorthand enum variant {variant:?}; use explicit `Variant: Type` syntax"
+    )]
+    EnumExtraPayload {
+        variant: String,
+        found: String,
+        at: usize,
+    },
+    #[error("nesting is too deep (maximum depth {limit})")]
+    NestingTooDeep { limit: usize, at: usize },
 }
 
 impl ParseError {
@@ -28,19 +38,42 @@ impl ParseError {
             ParseError::UnexpectedEof => None,
             ParseError::Unexpected(_, b)
             | ParseError::UnknownType(_, b)
-            | ParseError::Expected { at: b, .. } => Some(*b),
+            | ParseError::Expected { at: b, .. }
+            | ParseError::EnumExtraPayload { at: b, .. }
+            | ParseError::NestingTooDeep { at: b, .. } => Some(*b),
         }
     }
 }
 
+const MAX_NESTING_DEPTH: usize = 64;
+
 pub struct Parser<'a> {
     toks: &'a [Spanned],
     pos: usize,
+    expr_depth: usize,
+    type_depth: usize,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Spanned]) -> Self {
-        Self { toks, pos: 0 }
+        Self {
+            toks,
+            pos: 0,
+            expr_depth: 0,
+            type_depth: 0,
+        }
+    }
+
+    fn nesting_error(&self) -> ParseError {
+        let at = self
+            .peek()
+            .map(|s| s.span.start)
+            .or_else(|| self.toks.last().map(|s| s.span.end))
+            .unwrap_or(0);
+        ParseError::NestingTooDeep {
+            limit: MAX_NESTING_DEPTH,
+            at,
+        }
     }
 
     fn peek(&self) -> Option<&Spanned> {
@@ -540,14 +573,27 @@ impl<'a> Parser<'a> {
         // variant is always the next unit variant. Bare Named payloads (e.g.
         // `Variant Point`) are therefore not expressible in shorthand; write
         // `Variant: (Box Point)` for a supported Named payload.
+        let mut legacy_payload = false;
         let payload = if matches!(self.peek().map(|s| &s.tok), Some(Token::Colon)) {
             self.bump();
             Some(self.parse_type()?)
         } else if self.peek_is_legacy_payload_start() {
+            legacy_payload = true;
             Some(self.parse_type()?)
         } else {
             None
         };
+        if legacy_payload
+            && let Some(tok) = self.peek()
+            && let Token::Ident(s) = &tok.tok
+            && crate::builtins::is_type_keyword(s)
+        {
+            return Err(ParseError::EnumExtraPayload {
+                variant: name,
+                found: s.clone(),
+                at: tok.span.start,
+            });
+        }
         let end = self
             .toks
             .get(self.pos.saturating_sub(1))
@@ -744,6 +790,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Type, ParseError> {
+        if self.type_depth >= MAX_NESTING_DEPTH {
+            return Err(self.nesting_error());
+        }
+        self.type_depth += 1;
+        let result = self.parse_type_inner();
+        self.type_depth -= 1;
+        result
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Type, ParseError> {
         let t = self.peek().ok_or(ParseError::UnexpectedEof)?;
         match &t.tok {
             Token::Ident(_) => {
@@ -843,6 +899,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        if self.expr_depth >= MAX_NESTING_DEPTH {
+            return Err(self.nesting_error());
+        }
+        self.expr_depth += 1;
+        let result = self.parse_expr_inner();
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, ParseError> {
         let t = self.peek().ok_or(ParseError::UnexpectedEof)?;
         let start = t.span.start;
         match &t.tok {
@@ -1484,6 +1550,105 @@ mod tests {
                 parse(src).is_err(),
                 "missing payload type should fail: {src}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_enum_rejects_extra_shorthand_payload() {
+        let src = "(enum Shape Circle f64 Rect f64 f64)";
+        let err = parse(src).expect_err("extra shorthand payload must fail");
+        match &err {
+            FrontendError::Parse(ParseError::EnumExtraPayload { variant, found, at }) => {
+                assert_eq!(variant, "Rect");
+                assert_eq!(found, "f64");
+                assert_eq!(*at, src.rfind("f64").unwrap());
+            }
+            other => panic!("expected EnumExtraPayload, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains("Variant: Type"), "message={msg:?}");
+
+        for kw in [
+            "i32", "i64", "f32", "f64", "bool", "str", "unit", "Array", "Vec", "Box", "Rc", "Weak",
+            "Ref",
+        ] {
+            let src = format!("(enum E A i32 {kw})");
+            let err = parse(&src).expect_err("second type keyword must fail");
+            match err {
+                FrontendError::Parse(ParseError::EnumExtraPayload { found, at, .. }) => {
+                    assert_eq!(found, kw);
+                    assert_eq!(at, src.rfind(kw).unwrap());
+                }
+                other => panic!("{kw}: expected EnumExtraPayload, got {other:?}"),
+            }
+        }
+
+        let two_units = parse_enum("(enum E A P)");
+        assert_eq!(variant_summary(&two_units), vec![("A", None), ("P", None)]);
+    }
+
+    fn nested_box_expr(depth: usize) -> String {
+        let boxes = depth.saturating_sub(1);
+        format!("{}0{}", "(box ".repeat(boxes), ")".repeat(boxes))
+    }
+
+    fn nested_box_type(depth: usize) -> String {
+        let wrappers = depth.saturating_sub(1);
+        format!("{}i32{}", "(Box ".repeat(wrappers), ")".repeat(wrappers))
+    }
+
+    #[test]
+    fn parser_rejects_excessive_expression_nesting() {
+        let allowed = nested_box_expr(MAX_NESTING_DEPTH);
+        assert!(
+            parse_expr_src(&allowed).is_ok(),
+            "expression nesting at limit should parse"
+        );
+
+        let rejected = nested_box_expr(MAX_NESTING_DEPTH + 1);
+        let err = parse_expr_src(&rejected).expect_err("nesting above limit must fail");
+        assert!(err.to_string().contains("nesting is too deep"), "err={err}");
+        match err {
+            FrontendError::Parse(ParseError::NestingTooDeep { limit, at }) => {
+                assert_eq!(limit, MAX_NESTING_DEPTH);
+                assert!(at < rejected.len(), "byte offset out of bounds: {at}");
+            }
+            other => panic!("expected NestingTooDeep, got {other:?}"),
+        }
+
+        let prog_src = format!(
+            "(defn main [] -> i32 {})",
+            nested_box_expr(MAX_NESTING_DEPTH + 1)
+        );
+        assert!(matches!(
+            parse(&prog_src),
+            Err(FrontendError::Parse(ParseError::NestingTooDeep { .. }))
+        ));
+    }
+
+    #[test]
+    fn parser_rejects_excessive_type_nesting() {
+        let allowed = format!(
+            "(defn f [x: {}] -> i32 0)",
+            nested_box_type(MAX_NESTING_DEPTH)
+        );
+        assert!(
+            parse(&allowed).is_ok(),
+            "type nesting at limit should parse"
+        );
+
+        let rejected = format!(
+            "(defn f [x: {}] -> i32 0)",
+            nested_box_type(MAX_NESTING_DEPTH + 1)
+        );
+        let err = parse(&rejected).expect_err("type nesting above limit must fail");
+        assert!(err.to_string().contains("nesting is too deep"), "err={err}");
+        match err {
+            FrontendError::Parse(ParseError::NestingTooDeep { limit, at }) => {
+                assert_eq!(limit, MAX_NESTING_DEPTH);
+                assert!(at < rejected.len(), "byte offset out of bounds: {at}");
+            }
+            other => panic!("expected NestingTooDeep, got {other:?}"),
         }
     }
 }

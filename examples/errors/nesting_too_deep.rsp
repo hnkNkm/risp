@@ -1,0 +1,6 @@
+; Deeply nested expressions are rejected by the parser depth limit (no stack overflow).
+;;! error_at: 6:323
+;;! error_contains: nesting is too deep
+
+(defn main [] -> i32
+  (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box (box 0)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))

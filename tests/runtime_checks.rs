@@ -79,8 +79,8 @@ fn assert_bounds_failure(tag: &str, src: &str, expected_detail: &str) {
 fn aget_out_of_bounds_aborts() {
     let negative = r#"
 (defn main [] -> i32
-  (let [a: (Array i32 3) (array i32 1 2 3)]
-    (aget a -1)))
+  (let [a: (Array i32 3) (array i32 1 2 3), i: i32 -1]
+    (aget a i)))
 "#;
     assert_bounds_failure(
         "aget-negative",
@@ -90,8 +90,8 @@ fn aget_out_of_bounds_aborts() {
 
     let too_large = r#"
 (defn main [] -> i32
-  (let [a: (Array i32 3) (array i32 1 2 3)]
-    (aget a 3)))
+  (let [a: (Array i32 3) (array i32 1 2 3), i: i32 3]
+    (aget a i)))
 "#;
     assert_bounds_failure(
         "aget-too-large",
@@ -104,9 +104,9 @@ fn aget_out_of_bounds_aborts() {
 fn aset_out_of_bounds_aborts() {
     let negative = r#"
 (defn main [] -> i32
-  (let [a: (Array i32 3) (array i32 1 2 3)]
+  (let [a: (Array i32 3) (array i32 1 2 3), i: i32 -1]
     (do
-      (aset! a -1 9)
+      (aset! a i 9)
       0)))
 "#;
     assert_bounds_failure(
@@ -117,9 +117,9 @@ fn aset_out_of_bounds_aborts() {
 
     let too_large = r#"
 (defn main [] -> i32
-  (let [a: (Array i32 3) (array i32 1 2 3)]
+  (let [a: (Array i32 3) (array i32 1 2 3), i: i32 3]
     (do
-      (aset! a 3 9)
+      (aset! a i 9)
       0)))
 "#;
     assert_bounds_failure(

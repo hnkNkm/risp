@@ -46,6 +46,8 @@ pub enum TypeError {
     AssignRef(String, Span),
     #[error("array element type {0} is not supported")]
     BadArrayElem(Type, Span),
+    #[error("array index {index} out of bounds for array of length {len}")]
+    ArrayIndexOutOfBounds { index: i64, len: u32, span: Span },
     #[error(
         "ADT field/payload type {0} is not supported (named types must be wrapped in Box/Rc/Weak)"
     )]
@@ -177,6 +179,7 @@ impl TypeError {
             | TypeError::AssignConst(_, s)
             | TypeError::AssignRef(_, s)
             | TypeError::BadArrayElem(_, s)
+            | TypeError::ArrayIndexOutOfBounds { span: s, .. }
             | TypeError::BadAdtField(_, s)
             | TypeError::InvalidUnitPosition { span: s, .. }
             | TypeError::UnknownField(_, _, s)
@@ -1865,8 +1868,21 @@ impl TypeCk {
         match builtin.operands {
             Operands::Numeric => self.check_numeric_args(callee, args, env, borrows),
             Operands::OrderedCmp | Operands::EqualityCmp => {
+                let is_eq = matches!(builtin.operands, Operands::EqualityCmp);
                 let a_span = args[0].span;
                 let a = self.check_expr(&mut args[0], env, borrows, UseMode::Move)?;
+                let allowed = if is_eq {
+                    is_numeric(&a) || a == Type::Bool || a == Type::Str
+                } else {
+                    is_numeric(&a)
+                };
+                if !allowed {
+                    return Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: a,
+                        span: a_span,
+                    });
+                }
                 let b_span = args[1].span;
                 let b = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
                 if a != b {
@@ -1874,15 +1890,6 @@ impl TypeCk {
                         expected: a,
                         found: b,
                         span: b_span,
-                    });
-                }
-                let is_eq = matches!(builtin.operands, Operands::EqualityCmp);
-                let allowed = is_numeric(&a) || a == Type::Bool || (is_eq && a == Type::Str);
-                if !allowed {
-                    return Err(TypeError::BadOperand {
-                        op: callee.to_string(),
-                        ty: a,
-                        span: a_span,
                     });
                 }
                 Ok(Type::Bool)
@@ -1932,31 +1939,51 @@ impl TypeCk {
             Operands::ArrayGet => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, borrows, UseMode::Move)?;
-                let Type::Array { elem, .. } = at else {
+                let Type::Array { elem, len } = at else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 };
+                let const_idx = const_int_lit(&args[1]);
                 let i_span = args[1].span;
                 let it = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
                 expect(&Type::I32, &it, i_span)?;
+                if let Some(index) = const_idx
+                    && (index < 0 || index >= i64::from(len))
+                {
+                    return Err(TypeError::ArrayIndexOutOfBounds {
+                        index,
+                        len,
+                        span: i_span,
+                    });
+                }
                 Ok(*elem)
             }
             Operands::ArraySet => {
                 let a_span = args[0].span;
                 let at = self.check_expr(&mut args[0], env, borrows, UseMode::Move)?;
-                let Type::Array { elem, .. } = at else {
+                let Type::Array { elem, len } = at else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
                         ty: at,
                         span: a_span,
                     });
                 };
+                let const_idx = const_int_lit(&args[1]);
                 let i_span = args[1].span;
                 let it = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
                 expect(&Type::I32, &it, i_span)?;
+                if let Some(index) = const_idx
+                    && (index < 0 || index >= i64::from(len))
+                {
+                    return Err(TypeError::ArrayIndexOutOfBounds {
+                        index,
+                        len,
+                        span: i_span,
+                    });
+                }
                 let v_span = args[2].span;
                 let vt = self.check_expr(&mut args[2], env, borrows, UseMode::Move)?;
                 expect(&elem, &vt, v_span)?;
@@ -2557,6 +2584,13 @@ fn lit_type(l: &Lit) -> Type {
         },
         Lit::Bool(_) => Type::Bool,
         Lit::Str(_) => Type::Str,
+    }
+}
+
+fn const_int_lit(expr: &Expr) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::Lit(Lit::Int(v, _)) => Some(*v),
+        _ => None,
     }
 }
 
@@ -3306,19 +3340,105 @@ mod tests {
     }
 
     #[test]
-    fn str_equality_is_allowed_but_ordering_is_not() {
+    fn str_and_bool_equality_are_allowed_but_ordering_is_not() {
         for op in ["=", "!="] {
-            let src = format!(r#"(defn main [] -> i32 (if ({op} "a" "b") 0 1))"#);
-            assert!(check_src(&src).is_ok(), "op {op} should be allowed");
+            for args in [r#""a" "b""#, "true false"] {
+                let src = format!(r#"(defn main [] -> i32 (if ({op} {args}) 0 1))"#);
+                assert!(
+                    check_src(&src).is_ok(),
+                    "op {op} on {args} should be allowed"
+                );
+            }
         }
         for op in ["<", "<=", ">", ">="] {
-            let src = format!(r#"(defn main [] -> i32 (if ({op} "a" "b") 0 1))"#);
-            let err = check_src(&src).expect_err("ordering on str should be rejected");
-            assert!(
-                matches!(err, TypeError::BadOperand { .. }),
-                "op {op}: unexpected error {err:?}"
-            );
+            for args in [r#""a" "b""#, "true false"] {
+                let src = format!(r#"(defn main [] -> i32 (if ({op} {args}) 0 1))"#);
+                let err = check_src(&src).expect_err("ordering on str/bool should be rejected");
+                match err {
+                    TypeError::BadOperand { op: got, ty, span } => {
+                        assert_eq!(got, op);
+                        assert!(matches!(ty, Type::Bool | Type::Str), "ty={ty:?}");
+                        assert!(span.end > span.start, "op {op}: empty error span");
+                    }
+                    other => panic!("op {op} on {args}: expected BadOperand, got {other:?}"),
+                }
+            }
         }
+    }
+
+    #[test]
+    fn equality_rejects_unsupported_first_operand_before_second_move() {
+        let src = r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (if (= p p) 0 1)))
+"#;
+        match check_src(src).expect_err("Named equality should be rejected") {
+            TypeError::BadOperand { op, ty, span } => {
+                assert_eq!(op, "=");
+                assert_eq!(ty, Type::Named("Point".into()));
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected BadOperand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn constant_array_indices_are_checked_at_compile_time() {
+        let cases: &[(&str, i64)] = &[
+            (
+                r#"(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (aget a -1)))"#,
+                -1,
+            ),
+            (
+                r#"(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (aget a 3)))"#,
+                3,
+            ),
+            (
+                r#"(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (do
+      (aset! a -1 9)
+      0)))"#,
+                -1,
+            ),
+            (
+                r#"(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (do
+      (aset! a 3 9)
+      0)))"#,
+                3,
+            ),
+        ];
+        for (src, want_index) in cases {
+            match check_src(src).expect_err("constant out-of-bounds index must be rejected") {
+                TypeError::ArrayIndexOutOfBounds { index, len, span } => {
+                    assert_eq!(index, *want_index);
+                    assert_eq!(len, 3);
+                    assert!(span.end > span.start, "empty error span");
+                }
+                other => panic!("expected ArrayIndexOutOfBounds, got {other:?}\nsrc: {src}"),
+            }
+        }
+
+        let ok = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3), i: i32 3]
+    (do
+      (aset! a 2 30)
+      (aset! a i 9)
+      (+ (aget a 0) (aget a i)))))
+"#;
+        assert!(
+            check_src(ok).is_ok(),
+            "in-bounds and dynamic indices must pass"
+        );
     }
 
     #[test]

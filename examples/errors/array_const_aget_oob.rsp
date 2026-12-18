@@ -1,0 +1,7 @@
+; Constant out-of-bounds aget is rejected at compile time.
+;;! error_at: 7:13
+;;! error_contains: array index 3 out of bounds for array of length 3
+
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (aget a 3)))

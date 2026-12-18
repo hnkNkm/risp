@@ -1,0 +1,6 @@
+; Ordered comparisons accept only numeric operands, never bool.
+;;! error_at: 6:10
+;;! error_contains: operator "<" cannot be applied to bool
+
+(defn main [] -> i32
+  (if (< true false) 0 1))
