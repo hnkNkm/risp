@@ -22,7 +22,9 @@ use parser::FrontendError;
 use sourcemap::SourceMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(ClapParser)]
 #[command(name = "risp", about = "Risp language compiler")]
@@ -95,17 +97,15 @@ fn run(cli: Cli) -> Result<(), String> {
             build(&input, output.as_deref(), &options)?;
         }
         Cmd::Run { input } => {
-            let out = build(&input, None, &options)?;
-            // Ensure relative path is invokable
-            let exec = if out.is_absolute() {
-                out
-            } else {
-                let mut p = std::env::current_dir().map_err(plain)?;
-                p.push(out);
-                p
+            let status = {
+                let tmp = TempRunDir::new()?;
+                let exe = tmp.path().join("program");
+                build(&input, Some(&exe), &options)?;
+                Command::new(&exe).status().map_err(plain)?
             };
-            let status = Command::new(&exec).status().map_err(plain)?;
-            std::process::exit(status.code().unwrap_or(1));
+            // The temporary build directory has been removed before we
+            // propagate the child's exit status or report its signal.
+            propagate_exit_status(status)?;
         }
         Cmd::Repl => {
             if std::env::var_os("RISP_REPL_WORKER").is_some() {
@@ -116,6 +116,61 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Temporary directory used for `risp run` executables. Removed on drop for
+/// both successful and failed runs.
+struct TempRunDir(PathBuf);
+
+impl TempRunDir {
+    fn new() -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("risp-run-{}-{nanos}-{seq}", std::process::id()));
+        fs::create_dir(&dir).map_err(|e| {
+            plain(format!(
+                "could not create temporary directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRunDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn propagate_exit_status(status: ExitStatus) -> Result<(), String> {
+    if status.success() {
+        return Ok(());
+    }
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            match repl::signal_name(signal) {
+                Some(name) => eprintln!("error: process killed by signal {name} ({signal})"),
+                None => eprintln!("error: process killed by signal {signal}"),
+            }
+            std::process::exit(128 + signal);
+        }
+    }
+    Err(plain(format!("process terminated abnormally: {status}")))
 }
 
 fn load(input: &Path) -> Result<(String, String), String> {
