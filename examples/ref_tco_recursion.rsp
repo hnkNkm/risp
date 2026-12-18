@@ -1,0 +1,27 @@
+; Recursive functions with a Ref parameter must disable self-TCO so a Ref
+; argument cannot point at a dropped/zeroed local after the loop jump.
+;;! stdout: ok: ref-tco
+;;! exit: 0
+
+(struct Holder [b: (Box i32), n: i32])
+
+; Under self-TCO, the tail call would zero `q` before reading `(field r n)`
+; on the next iteration and return 0 instead of 11.
+(defn probe [r: (Ref Holder), depth: i32] -> i32
+  (if (<= depth 0)
+    (field r n)
+    (let [q: Holder (Holder (box (+ depth 10)) (+ depth 10))]
+      (probe (borrow q) (- depth 1)))))
+
+; Tail recursion passing an existing Ref parameter back through.
+(defn repeat-ref [r: (Ref Holder), n: i32, acc: i32] -> i32
+  (if (<= n 0)
+    acc
+    (repeat-ref r (- n 1) (+ acc (field r n)))))
+
+(defn main [] -> i32
+  (let [outer: Holder (Holder (box 5) 3)]
+    (if (and (= (probe (borrow outer) 2) 11)
+             (= (repeat-ref (borrow outer) 3 0) 9))
+      (do (println "ok: ref-tco") 0)
+      (do (println "FAIL: ref-tco") 1))))

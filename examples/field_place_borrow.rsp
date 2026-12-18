@@ -1,0 +1,25 @@
+; Field place semantics: borrowing a Vec field for vpush!/vget/vlen does not
+; move or zero the struct, copy fields remain readable, and a move field can
+; still be extracted exactly once.
+;;! stdout: ok: field-place-borrow
+;;! exit: 0
+
+(struct Holder [v: (Vec i32), b: (Box i32), n: i32])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec i32) (box 7) 5)]
+    (do
+      (vpush! (field h v) 10)
+      (vpush! (field h v) 20)
+      (let [len: i32 (vlen (field h v))
+            first: i32 (vget (field h v) 0)
+            second: i32 (vget (field h v) 1)
+            n: i32 (field h n)
+            boxed: i32 (unbox (field h b))]
+        (if (and (= len 2) (= first 10))
+          (if (and (= second 20) (= n 5))
+            (if (= boxed 7)
+              (do (println "ok: field-place-borrow") 0)
+              (do (println "FAIL: field-place-borrow") 1))
+            (do (println "FAIL: field-place-borrow") 1))
+          (do (println "FAIL: field-place-borrow") 1))))))

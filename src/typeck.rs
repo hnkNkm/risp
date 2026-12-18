@@ -315,8 +315,20 @@ fn is_bare_self(param: &Param) -> bool {
         && param.span.end.saturating_sub(param.span.start) == "self".len()
 }
 
+fn contains_ref(ty: &Type) -> bool {
+    match ty {
+        Type::Ref(_) => true,
+        Type::Array { elem, .. }
+        | Type::Box(elem)
+        | Type::Vec { elem }
+        | Type::Rc(elem)
+        | Type::Weak(elem) => contains_ref(elem),
+        _ => false,
+    }
+}
+
 fn reject_ref_return(ty: &Type, span: Span) -> Result<(), TypeError> {
-    if matches!(ty, Type::Ref(_)) {
+    if contains_ref(ty) {
         Err(TypeError::CannotReturnRef(span))
     } else {
         Ok(())
@@ -1301,7 +1313,7 @@ impl TypeCk {
                 }
             }
             ExprKind::Field { base, field } => {
-                let bt = self.check_expr(base, env, UseMode::Ref)?;
+                let (bt, binfo) = self.check_expr_prov(base, env, UseMode::Ref)?;
                 let via_ref = matches!(&bt, Type::Ref(_));
                 let Some(n) = named_struct_of(&bt) else {
                     return Err(TypeError::FieldOnNonStruct(bt, span));
@@ -1318,7 +1330,14 @@ impl TypeCk {
                     if via_ref {
                         return Err(TypeError::MoveOutOfRef(span));
                     }
-                    mark_place_base_moved(base.as_ref(), env, span)?;
+                    // A field projected as a place (outer `UseMode::Ref`, e.g.
+                    // receiver of `vpush!`/`vlen`) is borrowed, not moved.
+                    if mode == UseMode::Move {
+                        mark_place_base_moved(base.as_ref(), env, span)?;
+                    }
+                }
+                if contains_ref(&field_ty) {
+                    info = binfo;
                 }
                 field_ty
             }
@@ -3592,5 +3611,125 @@ mod tests {
         for src in cases {
             assert!(check_src(src).is_ok(), "src: {src}");
         }
+    }
+
+    #[test]
+    fn field_place_borrow_does_not_move_base() {
+        let src = r#"
+(struct Holder [v: (Vec i32), b: (Box i32), n: i32])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec i32) (box 7) 5)]
+    (do
+      (vpush! (field h v) 1)
+      (let [len: i32 (vlen (field h v))
+            first: i32 (vget (field h v) 0)
+            n: i32 (field h n)]
+        (+ (+ len first) n)))))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn move_field_place_through_ref_is_rejected() {
+        let src = r#"
+(struct Holder [v: (Vec i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec i32))]
+    (vlen (field (borrow h) v))))
+"#;
+        let err = check_src(src).expect_err("move field through Ref should be rejected");
+        assert!(
+            matches!(err, TypeError::MoveOutOfRef(_)),
+            "expected MoveOutOfRef, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn moving_move_field_once_is_allowed() {
+        let src = r#"
+(struct Holder [v: (Vec i32), b: (Box i32)])
+
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec i32) (box 7))]
+    (unbox (field h b))))
+"#;
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn ref_return_rejections_are_recursive() {
+        let cases = [
+            "(defn bad [p: Point] -> (Box (Ref Point)) 0)",
+            "(defn bad [p: Point] -> (Rc (Ref Point)) 0)",
+            "(defn bad [p: Point] -> (Weak (Ref Point)) 0)",
+        ];
+        for decl in cases {
+            let src = format!(
+                "(struct Point [x: i32])\n{decl}\n(defn main [] -> i32 0)\n"
+            );
+            let err = check_src(&src).expect_err("wrapped Ref return should be rejected");
+            assert!(
+                matches!(err, TypeError::CannotReturnRef(_)),
+                "expected CannotReturnRef, got {err:?}\nsrc: {src}"
+            );
+        }
+
+        let trait_src = r#"
+(struct Point [x: i32])
+(trait T (get [self] -> (Box (Ref Point))))
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(trait_src).expect_err("trait wrapped Ref return should be rejected");
+        assert!(
+            matches!(err, TypeError::CannotReturnRef(_)),
+            "expected CannotReturnRef, got {err:?}"
+        );
+
+        let generic_inst_src = r#"
+(struct Point [x: i32])
+(defn wrap [T] [x: T] -> (Box T) (box x))
+(defn main [] -> i32
+  (let [p: Point (Point 1)]
+    (do
+      (wrap (borrow p))
+      0)))
+"#;
+        let err =
+            check_src(generic_inst_src).expect_err("generic wrapped Ref return should be rejected");
+        assert!(
+            matches!(err, TypeError::CannotReturnRef(_)),
+            "expected CannotReturnRef, got {err:?}"
+        );
+
+        let extern_src = r#"
+(struct Point [x: i32])
+(extern "C" bad [] -> (Box (Ref Point)))
+(defn main [] -> i32 0)
+"#;
+        let err = check_src(extern_src).expect_err("extern wrapped Ref return should be rejected");
+        assert!(
+            matches!(err, TypeError::BadExternType(..)),
+            "expected BadExternType, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn ref_param_recursion_is_allowed() {
+        let src = r#"
+(struct Holder [x: i32, y: i32])
+
+(defn probe [r: (Ref Holder), depth: i32] -> i32
+  (if (<= depth 0)
+    (field r x)
+    (let [q: Holder (Holder depth depth)]
+      (probe (borrow q) (- depth 1)))))
+
+(defn main [] -> i32
+  (let [h: Holder (Holder 7 8)]
+    (probe (borrow h) 3)))
+"#;
+        assert!(check_src(src).is_ok());
     }
 }

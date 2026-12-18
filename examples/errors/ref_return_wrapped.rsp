@@ -1,0 +1,11 @@
+; Returning a Ref wrapped in another type is forbidden too (no lifetimes).
+;;! error_at: 7:1
+;;! error_contains: cannot return a reference
+
+(struct Point [x: i32, y: i32])
+
+(defn bad [p: Point] -> (Box (Ref Point))
+  (box p))
+
+(defn main [] -> i32
+  0)
