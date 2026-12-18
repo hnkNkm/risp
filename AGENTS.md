@@ -14,12 +14,12 @@ Current syntax and semantics:
 - Traits/impls: `(trait Name (method [self ...] -> T)*)` and `(impl Trait for Ty (method [self ...] -> T body)*)`. Dispatch is static. Method names are global across traits and must be unique; the first parameter must be bare `self`.
 - Generics: `(defn f [T] [x: T] -> T ...)` and trait-bounded `(defn f [T: Trait] ...)`. Type parameters come before value parameters; calls are monomorphized in typeck and cached deterministically. Monomorphization limits are a type-argument nesting depth of 16 and at most 128 instances (`GenericInstantiationLimit`). Generic `struct`/`enum` definitions are not supported.
 - Macros: `(defmacro name [params] template)`, expanded before typeck. Expansion is only partially hygienic: template-introduced `let`/`match` binders are gensymmed, while free identifiers in templates resolve at the call site. Arguments are expanded first; `set!` macro targets must resolve to a variable; duplicate params, builtin/special-form/top-level name collisions, arity mismatches, and expansion depth beyond 64 are errors.
-- Modules: optional first `(module name)`; `(import name)` loads same-directory `name.rsp` (then entry-directory `name.rsp` if needed), prefixes imported globals with `name/`, rejects cycles/name mismatches/name collisions across canonical paths, and is available in normal builds but not the REPL. Module and import names must be a single segment matching `[A-Za-z_][A-Za-z0-9_-]*` (validated before any path join); resolve errors inside imported modules carry the imported file/source for diagnostics.
+- Modules: optional first `(module name)`; `(import name)` searches `name.rsp` in the importer's directory, then the entry file's directory, then `-I/--include` dirs in order, then `RISP_PATH` dirs in order (first hit wins; no cross-dir merging), prefixes imported globals with `name/`, and rejects cycles/name mismatches/name collisions across canonical paths. Import is supported in normal builds and the REPL (base directory: current working directory; `(module …)` is stripped in the REPL). Module and import names must be a single segment matching `[A-Za-z_][A-Za-z0-9_-]*` (validated before any path join); resolve errors inside imported modules carry the imported file/source for diagnostics.
 - FFI: `(extern "C" name [params] -> ret)` for C ABI calls; `str` maps to C strings at the boundary.
 - Validation: definition/method/variant names cannot collide with builtins, special forms, type keywords, `__`/`risp_` internal prefixes, or other definitions. `unit` is rejected in value positions (parameters, `let` bindings, ADT fields/payloads, wrapper inners, generic type arguments, trait impl target) but allowed as a return/expression result. Duplicate parameters/fields/variants are rejected; struct/enum declarations are registered in a first pass so forward references through allowed wrappers resolve. `main` must have signature `[] -> i32`, with a diagnostic showing the actual signature (generic/extern `main` rejected).
 - Memory model: `Named`, `(Box T)`, and `(Vec T)` are move types (moved locals are zeroed; use after move is a `TypeError`). Numerics, `bool`, `Array`, `str`, `(Rc T)`, `(Weak T)`, and `unit` are Copy-like; using `str`/`Rc`/`Weak` retains/runs reference-count operations. Ownership tracking uses `is_move_type` plus per-local `moved` flags, with drop/retain handled in codegen. There are no lifetimes and no GC.
 - Runtime checks: `aget`/`aset!` bounds-check and abort on out-of-range indices; integer `/`/`mod` abort on zero divisor and `INT_MIN / -1` overflow; float→int casts saturate (NaN→0, out-of-range clamps, otherwise truncates). `str` equality is content-based via `risp_str_eq`; ordering is rejected.
-- Current limits: `Vec` elements support `i32`/`i64`/`f32`/`f64`/`bool`/`str` and `(Rc T)`/`(Weak T)` whose inner type is payload-safe (scalars, `bool`, `str`, `Named`, `Box`, `Rc`, `Vec`; `unit`/`Array`/`Ref`/nested `Weak` are rejected); direct `Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` elements are rejected for now (Box/Named/Vec need a future `vpop!`/`vget-ref` API); arrays are local values and cannot appear in function signatures; no closures; no generic structs/enums; no trait objects/dynamic dispatch; `str` has equality but no ordering; modules have no search-path extension or re-exports.
+- Current limits: `Vec` elements support `i32`/`i64`/`f32`/`f64`/`bool`/`str` and `(Rc T)`/`(Weak T)` whose inner type is payload-safe (scalars, `bool`, `str`, `Named`, `Box`, `Rc`, `Vec`; `unit`/`Array`/`Ref`/nested `Weak` are rejected); direct `Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` elements are rejected for now (Box/Named/Vec need a future `vpop!`/`vget-ref` API); arrays are local values and cannot appear in function signatures; no closures; no generic structs/enums; no trait objects/dynamic dispatch; `str` has equality but no ordering; modules have no re-exports.
 
 ## Architecture & Data Flow
 
@@ -29,7 +29,7 @@ Normal compilation path (`src/main.rs`):
 .rsp
   → lexer::lex
   → parser::parse (S-expressions → AST)
-  → resolve::resolve (module/import, qualified-name prefixing)
+  → resolve::resolve_with_options (module/import search paths, qualified-name prefixing)
   → macroexpand::expand (collect/remove defmacro, hygienic expansion)
   → typeck::TypeCk::check (types, ownership/borrows, trait/impl validation, generic monomorphization)
   → codegen::Codegen::compile_program (LLVM IR, drop/retain, self-TCO, recursive drop functions)
@@ -40,7 +40,7 @@ Normal compilation path (`src/main.rs`):
 
 - `src/builtins.rs` is the single source of truth for call-form builtins: `BUILTINS` stores `name`, `arity`, `operands`, and `lowering`, consumed by typeck (operand checking), codegen (IR lowering), and macroexpand (collision checks). `SPECIAL_FORMS` lists parser/AST-recognized form heads; special forms are not builtin table entries.
 - Diagnostics flow: frontend errors use `LexError`/`ParseError` wrapped in `FrontendError`; each later stage has its own thiserror enum (`ResolveError`, `MacroError`, `TypeError` shared by type checking and ownership checks; `CodegenError::{Llvm, Internal}`). `src/diagnostic.rs` renders rustc-style `error:` headers, file:line:col, and caret spans, taking byte offsets as input while reporting columns and caret offsets/widths as Unicode scalar-value counts within the line; multiline spans clamp the caret to the end of the first line, and `UnexpectedEof` uses `Loc::eof` at the end of the last source line.
-- The REPL is a separate execution path in `src/repl.rs`: it accumulates definition source in a `Session`, re-parses/rechecks the accumulated program, and evaluates expressions by first validating a non-printing wrapper `(defn <fresh-repl-main> [] -> i32 (do <input> 0))` (so unit/non-printable expressions are accepted and real errors surface), then trying `(do (println <input>) 0)`; printable results JIT with printing, while non-printable/unit expressions fall back to JITting the validated non-printing wrapper for side effects only. The synthetic name is made fresh against user definitions. Input tracking ignores string literals and `;` line comments, skips whitespace/comment-only input, and reports `UnexpectedEof` on EOF with an unfinished buffer. It JITs through inkwell's `ExecutionEngine` (`OptimizationLevel::None`), calls `Target::initialize_native`, and maps libc/runtime symbols into the engine with `add_global_mapping`. Runtime symbols are retained via the static runtime library built by `build.rs`. Commands: `:help`/`:h`, `:clear`, `:defs`, `:quit`/`:q`/`:exit`.
+- The REPL is a separate execution path in `src/repl.rs`: it accumulates definition source in a `Session`, re-parses/rechecks the accumulated program, and evaluates expressions by first validating a non-printing wrapper `(defn <fresh-repl-main> [] -> i32 (do <input> 0))` (so unit/non-printable expressions are accepted and real errors surface), then trying `(do (println <input>) 0)`; printable results JIT with printing, while non-printable/unit expressions fall back to JITting the validated non-printing wrapper for side effects only. The synthetic name is made fresh against user definitions. Input tracking ignores string literals and `;` line comments, skips whitespace/comment-only input, and reports `UnexpectedEof` on EOF with an unfinished buffer. It JITs through inkwell's `ExecutionEngine` (`OptimizationLevel::None`), calls `Target::initialize_native`, and maps libc/runtime symbols into the engine with `add_global_mapping`. Runtime symbols are retained via the static runtime library built by `build.rs`. Commands: `:help`/`:h`, `:clear`, `:defs`, `:quit`/`:q`/`:exit`. Imports in the REPL go through `resolve::prepare_repl` with the same CLI `-I` / `RISP_PATH` options and resolve relative to the current working directory.
 - `build.rs` compiles `runtime/risp_rt.c` into a static library with `cc` for JIT host linkage. Native `build`/`run` links the generated object directly with `runtime/risp_rt.c` using `$CC` (default `cc`).
 
 ## Key Directories
@@ -51,7 +51,7 @@ Normal compilation path (`src/main.rs`):
 | `runtime/` | C runtime (`risp_rt.c`, `risp_rt.h`): strings, boxes, generic Vec, Rc/Weak |
 | `examples/` | Happy-path `.rsp` programs and e2e fixtures; `examples/math.rsp` is a helper module without expectations |
 | `examples/errors/` | Diagnostic e2e fixtures with `;;! error_at`/`error_contains` headers |
-| `tests/` | Integration harnesses: `examples.rs` (e2e discovery/diagnostics), `repl.rs` (piped REPL), `runtime_checks.rs` (runtime abort/safety), `determinism.rs` (`emit-llvm` determinism) |
+| `tests/` | Integration harnesses: `examples.rs` (e2e discovery/diagnostics), `repl.rs` (piped REPL), `modules.rs` (module diagnostics/search paths), `runtime_checks.rs` (runtime abort/safety), `determinism.rs` (`emit-llvm` determinism) |
 | `build.rs` | Compiles static runtime for JIT host linking and emits rerun-if-changed directives |
 | `flake.nix`, `flake.lock`, `.envrc` | Nix dev shell with LLVM 18.1, Rust stable + extensions, cargo tools, lldb |
 | `.cargo/config.toml` | Defines `cargo risp` alias → `cargo run --quiet --` |
@@ -71,6 +71,7 @@ cargo build
 cargo test                         # unit + integration tests
 cargo test --test examples         # e2e examples only
 cargo test --test repl             # piped REPL integration tests
+cargo test --test modules          # module diagnostics and search-path tests
 cargo test --test runtime_checks   # runtime abort/safety checks
 cargo test --test determinism      # emit-llvm determinism
 cargo test examples_match_expectations
@@ -83,17 +84,18 @@ cargo fmt --check                  # formatting gate (must pass)
 Compiler CLI (direct binary or alias):
 
 ```sh
-cargo risp build <input.rsp> [-o <out>]
-cargo risp run <input.rsp>
-cargo risp emit-llvm <input.rsp>   # LLVM IR to stdout
-cargo risp emit-ast <input.rsp>    # debug AST dump
-cargo risp repl
+cargo risp [-I <dir>]... build <input.rsp> [-o <out>]
+cargo risp [-I <dir>]... run <input.rsp>
+cargo risp [-I <dir>]... emit-llvm <input.rsp>   # LLVM IR to stdout
+cargo risp emit-ast <input.rsp>    # debug AST dump (does not resolve imports)
+cargo risp [-I <dir>]... repl
 ```
 
 - Default output path for `build`/`run` is `<input-stem>` in the current working directory; `-o`/`--output` overrides it.
+- `-I`/`--include <DIR>` is a repeatable global option (accepted before or after the subcommand). Module search order is importer directory → entry file directory → `-I` dirs in order → `RISP_PATH` dirs in order (empty `RISP_PATH` entries ignored; first hit wins).
 - Native linking emits a temporary `<output>.o` next to the output path, links it with `runtime/risp_rt.c`, then removes the object on success.
 - `$CC` selects the native linker/driver; default is `cc`.
-- REPL definitions (`defn`, `def`, `defmacro`, `struct`, `enum`, `extern`, `trait`, `impl`, and syntactically `import`/`module`) persist across inputs; `import` is rejected in the REPL and `module` is stripped. Expressions are typechecked with a non-printing wrapper first; printable results are printed, while unit/non-printable expressions execute side effects without printing. Whitespace/comment-only input is skipped, and EOF with an unfinished expression reports an error.
+- REPL definitions (`defn`, `def`, `defmacro`, `struct`, `enum`, `extern`, `trait`, `impl`, and `import`) persist across inputs; `import` resolves through the same current-dir/`-I`/`RISP_PATH` search, and `(module …)` is stripped. Expressions are typechecked with a non-printing wrapper first; printable results are printed, while unit/non-printable expressions execute side effects without printing. Whitespace/comment-only input is skipped, and EOF with an unfinished expression reports an error.
 
 ## Code Conventions & Common Patterns
 
@@ -118,7 +120,7 @@ cargo risp repl
 | `src/lexer.rs` | Hand-written tokenizer with byte spans, UTF-8 strings, numeric suffixes |
 | `src/parser.rs` | Hand-written recursive-descent S-expression parser; top-level forms and expression special forms |
 | `src/ast.rs` | `Type`, `ExprKind`, `TopLevel`, spans; `Expr.ty` filled by typeck |
-| `src/resolve.rs` | Single-file modules, same-dir import loading/search, module-name validation, canonical-path cycle/identity checks, imported-file error origin, REPL preparation |
+| `src/resolve.rs` | Single-file modules, search paths (`resolve_with_options`, `-I`/`RISP_PATH` include-dir helper), module-name validation, canonical-path cycle/identity checks, imported-file error origin, REPL import preparation |
 | `src/macroexpand.rs` | `defmacro` collection/removal, argument-first expansion, hygienic binder renaming, `MacroError` |
 | `src/typeck.rs` | Type checking, ownership/move tracking, trait/impl validation, generic monomorphization, `TypeError` |
 | `src/codegen.rs` | Largest module: LLVM IR generation, runtime declarations, drop/retain, recursive drop functions, self-TCO, `CodegenError` |
@@ -127,7 +129,8 @@ cargo risp repl
 | `runtime/risp_rt.c`, `runtime/risp_rt.h` | C runtime for `str`, `Box`, generic `Vec` (type-erased elements), generic `Rc`/`Weak`, reference counting, allocation, bounds/arithmetic failure, saturating casts |
 | `build.rs` | `cc` build of static `risp_rt` library and rerun triggers for runtime changes |
 | `tests/examples.rs` | Discovers and runs happy/error examples from `;;!` headers with strict stdout/header validation and isolated temp dirs |
-| `tests/repl.rs` | Spawns `risp repl` with piped stdin and checks session, comment, unit/non-printable, and EOF behavior |
+| `tests/repl.rs` | Spawns `risp repl` with piped stdin and checks session, comment, unit/non-printable, EOF, and `-I`/`RISP_PATH` import behavior |
+| `tests/modules.rs` | Builds module programs to check imported diagnostics and `-I`/`RISP_PATH`/search-order behavior |
 | `tests/runtime_checks.rs` | Builds and runs programs that abort on array bounds, division/overflow, and cast checks |
 | `tests/determinism.rs` | Repeat `risp emit-llvm` runs for byte-identical IR on strings/generics/drop glue |
 | `examples/*.rsp`, `examples/errors/*.rsp` | Feature and diagnostic fixtures |
@@ -145,11 +148,12 @@ cargo risp repl
 
 ## Testing & QA
 
-- Standard Rust test harness with inline `#[cfg(test)] mod tests` modules. Current inline unit tests: 103 across `lexer.rs`, `parser.rs`, `resolve.rs`, `macroexpand.rs`, `repl.rs`, `diagnostic.rs`, `builtins.rs`, `typeck.rs`; `codegen.rs` currently has no inline tests. Integration test counts: `tests/examples.rs` 6 (2 e2e + 4 header parsing), `tests/repl.rs` 5, `tests/runtime_checks.rs` 8, `tests/determinism.rs` 2. Diagnostic tests cover UTF-8 char columns/carets, multiline span clamping, and EOF positions; REPL tests cover comment-aware balance, trivia skipping, leading-comment definition detection, and unit/non-printable expressions.
+- Standard Rust test harness with inline `#[cfg(test)] mod tests` modules. Current inline unit tests: 131 across `lexer.rs`, `parser.rs`, `resolve.rs`, `macroexpand.rs`, `repl.rs`, `diagnostic.rs`, `builtins.rs`, `typeck.rs`; `codegen.rs` currently has no inline tests. Integration test counts: `tests/examples.rs` 6 (2 e2e + 4 header parsing), `tests/repl.rs` 7, `tests/modules.rs` 8, `tests/runtime_checks.rs` 8, `tests/determinism.rs` 2. Diagnostic tests cover UTF-8 char columns/carets, multiline span clamping, and EOF positions; REPL tests cover comment-aware balance, trivia skipping, leading-comment definition detection, unit/non-printable expressions, and `-I`/`RISP_PATH` imports; resolve/module tests cover path precedence, `RISP_PATH` parsing, `NotFound` searched order, and REPL import preparation.
 - E2E happy path (`tests/examples.rs::examples_match_expectations`): discovers direct `examples/*.rsp` files (not subdirectories), builds with `risp build <file> -o <tmp>/<stem>`, runs it, and checks headers. `;;! stdout: <line>` is repeatable and must match actual stdout exactly (same order and line count) when declared; `;;! exit: <code>` checks the process exit code; malformed `exit:` headers are failures. Files with neither header are skipped silently (used for helper modules such as `examples/math.rsp`).
 - E2E error path (`tests/examples.rs::error_examples_match_diagnostics`): discovers direct `examples/errors/*.rsp` files, requires `risp build` to fail, checks stderr contains `:<line>:<col>` for `;;! error_at: <line>:<col>`, and checks every `;;! error_contains: <substring>`; malformed `error_at:` headers (including 0 line/column) are failures. Files with no error expectations are skipped.
 - Both e2e suites create per-process/per-test unique temp directories (PID + tag + time + atomic suffix) and remove them on drop via a `TempDir` guard, so tests can run concurrently without collisions.
-- `tests/repl.rs` spawns the built binary with piped stdin, verifies `; ok`, printable expression output, unit/non-printable expressions (e.g. `(println "hi")`, `(vec i32)`), comments containing parens, comment-only skipping, runtime operations (`str-concat`, `str-len`, string equality, `Box`, `Vec`, `Rc`/`Weak`), and EOF-with-unfinished-buffer errors.
+- `tests/repl.rs` spawns the built binary with piped stdin, verifies `; ok`, printable expression output, unit/non-printable expressions (e.g. `(println "hi")`, `(vec i32)`), comments containing parens, comment-only skipping, runtime operations (`str-concat`, `str-len`, string equality, `Box`, `Vec`, `Rc`/`Weak`), `-I`/`RISP_PATH` imports, and EOF-with-unfinished-buffer errors.
+- `tests/modules.rs` builds temporary module programs to check imported diagnostics plus `-I`, `RISP_PATH`, CLI-over-env precedence, entry-dir/include-dir precedence, and `run` option threading.
 - `tests/runtime_checks.rs` builds and runs small native programs to verify array bounds aborts, vector (`vget`) bounds aborts, division-by-zero and `INT_MIN / -1` overflow aborts, and that in-bounds/valid arithmetic and vector operations still work.
 - `tests/determinism.rs` runs `risp emit-llvm` repeatedly on examples exercising generics/strings/drop glue (including multiple droppable named types) and asserts byte-identical stdout.
 - To add e2e coverage, create a new `.rsp` directly under `examples/` (happy path, include `;;! stdout:` and/or `;;! exit:`) or `examples/errors/` (failure, include `;;! error_at:` and/or `;;! error_contains:`). Keep one feature per file, follow existing header/comment style, and avoid nested directories or files without headers when you expect the harness to run them. Error fixtures currently cover lexer/parser issues (including EOF and UTF-8 columns), type errors, ownership, FFI, modules, generics, traits, and macro errors.

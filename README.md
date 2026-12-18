@@ -235,7 +235,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | trait | `(trait Name (method [self ...] -> T)*)` / `(impl Name for T ...)`（静的ディスパッチ。先頭引数は bare `self` 可） |
 | ジェネリクス | `(defn f [T] [x: T] -> T ...)` / `(defn f [T: Trait] [x: T] -> ...)`（呼び出し時に単相化。struct/enum は未対応） |
 | マクロ | `(defmacro name [params] template)`（型検査前に展開。テンプレート導入の `let`/`match` 束縛は衛生化、自由識別子は呼び出し側解決。重複引数・名前衝突・arity・再帰展開深さを検証） |
-| モジュール | `(module name)` / `(import name)`（同ディレクトリの `name.rsp` を読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。REPL では import 不可） |
+| モジュール | `(module name)` / `(import name)`（`name.rsp` を importer ディレクトリ → エントリのディレクトリ → `-I/--include` の指定順 → `RISP_PATH` の順で検索し最初のヒットを読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。REPL でも import 可） |
 | FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換） |
 | 文字列 | `str-concat` / `str-len`（`str` は Rc） |
 | I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`） |
@@ -275,7 +275,14 @@ risp run   hello.rsp        # ビルドして実行
 risp emit-llvm hello.rsp    # LLVM IR を stdout に出力
 risp emit-ast  hello.rsp    # AST を dump（デバッグ用）
 risp repl                   # 対話 REPL（LLVM JIT）
+
+# モジュール検索ディレクトリ（グローバルオプション、繰り返し可）
+risp -I lib build main.rsp
+risp build -I lib -I vendor main.rsp
+RISP_PATH=lib:vendor risp build main.rsp
 ```
+
+`-I/--include <DIR>` は全サブコマンドで使えるグローバルオプション（`risp -I lib build main.rsp` と `risp build -I lib main.rsp` の両方の位置に対応）。`(import name)` は 1) importer のディレクトリ、2) エントリファイルのディレクトリ、3) `-I` の指定順、4) `RISP_PATH` の指定順（プラットフォームのパス区切りで分割、空要素は無視）で `name.rsp` を探し、最初に見つかったものだけを読む。相対パスはカレントディレクトリ基準。複数ディレクトリに同名モジュールがあってもマージはしない。
 
 開発中は `cargo risp` エイリアス（`.cargo/config.toml` で定義）が便利:
 
@@ -295,7 +302,8 @@ risp> (add 1 2)
 risp> :quit
 ```
 
-- `defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` はセッションに蓄積される（`:clear` で破棄、`:defs` で一覧）。先頭の空行・行コメントは無視して定義を判定する
+- `defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` / `import` はセッションに蓄積される（`:clear` で破棄、`:defs` で一覧）。先頭の空行・行コメントは無視して定義を判定する
+- `(import name)` はカレントディレクトリ、`-I/--include`、`RISP_PATH` の順で `name.rsp` を解決して読み込み、以降の式・定義から `name/f` として利用できる。`(module …)` は従来どおり除去される
 - それ以外の式は JIT 評価する。まず非表示ラッパー `(defn ... (do <expr> 0))` で型検査し、`println` 可能な値なら結果を表示する。unit や非表示型（集約・`Vec`/`Box` など）は副作用のみ実行して結果を表示しない
 - 括弧が閉じるまで複数行入力可。文字列リテラルと `;` 行コメントを無視して括弧を数え、コメント/空白だけの入力は評価しない
 - EOF 時に未完了の式が残っていればエラーとして報告する（黙って破棄しない）
@@ -318,6 +326,7 @@ error: undefined variable "missing"
 cargo test                           # unit + 全統合テスト
 cargo test --test examples           # e2e のみ（examples/*.rsp をビルド・実行・出力検証）
 cargo test --test repl               # piped REPL の統合テスト
+cargo test --test modules            # モジュール解決・検索パスの統合テスト
 cargo test --test runtime_checks     # 配列境界・演算・キャストの実行時検査
 cargo test --test determinism        # risp emit-llvm の決定性
 ```
@@ -397,7 +406,8 @@ cargo run -- run examples/hello.rsp
 - [x] 名前・型検証の強化（予約名・unit 値位置・重複引数・前方参照・`main` シグネチャ）
 - [x] 実行時安全性（配列境界・除算オーバーフロー・飽和キャスト）
 - [x] `Vec` の要素型拡張（`i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`。Rc/Weak の内側は payload-safe な型のみ。`Box` / `Named` / `Vec` の直接要素は将来の `vpop!` / `vget-ref` API が必要）
-- [ ] モジュール検索パスの拡張 / 再エクスポート
+- [x] モジュール検索パスの拡張（`-I/--include` / `RISP_PATH`、REPL import 対応）
+- [ ] 再エクスポート
 
 ## ライセンス
 

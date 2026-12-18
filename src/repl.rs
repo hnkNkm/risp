@@ -5,7 +5,7 @@ use crate::codegen::Codegen;
 use crate::diagnostic::{Loc, render};
 use crate::macroexpand;
 use crate::parser::{self, FrontendError};
-use crate::resolve;
+use crate::resolve::{self, ResolveOptions};
 use crate::typeck::{self, TypeCk};
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
@@ -58,9 +58,9 @@ unsafe extern "C" {
     fn risp_weak_release(payload: *mut c_void);
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(options: ResolveOptions) -> Result<(), String> {
     println!("Risp REPL (JIT). Type :help for commands, :quit to exit.");
-    let mut session = Session::new();
+    let mut session = Session::new(options);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut buf = String::new();
@@ -150,19 +150,24 @@ fn print_help() {
          ;   :quit / :q     exit\n\
          ;   :clear         drop accumulated definitions\n\
          ;   :defs          show accumulated definitions\n\
-         ; Definitions (`defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl`) persist across inputs.\n\
+         ; Definitions (`defn` / `def` / `defmacro` / `struct` / `enum` / `extern` / `trait` / `impl` / `import`) persist across inputs.\n\
          ; Other expressions are JIT-evaluated and printed."
     );
 }
 
 struct Session {
-    /// Accumulated top-level definition source (defn / def).
+    /// Accumulated top-level definition source (defn / def / import / ...).
     defs: Vec<String>,
+    /// Module search options (CLI -I plus RISP_PATH) used for imports.
+    options: ResolveOptions,
 }
 
 impl Session {
-    fn new() -> Self {
-        Self { defs: Vec::new() }
+    fn new(options: ResolveOptions) -> Self {
+        Self {
+            defs: Vec::new(),
+            options,
+        }
     }
 
     fn clear(&mut self) {
@@ -182,7 +187,8 @@ impl Session {
         trial.push(input.to_string());
         let src = trial.join("\n");
         let mut prog = parser::parse(&src).map_err(|e| render_frontend("<repl>", &src, &e))?;
-        resolve::prepare_repl(&mut prog).map_err(|e| resolve::render_error("<repl>", &src, &e))?;
+        resolve::prepare_repl(&mut prog, &self.options)
+            .map_err(|e| resolve::render_error("<repl>", &src, &e))?;
         macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
@@ -238,7 +244,8 @@ impl Session {
         if let Some(TopLevel::Function(f)) = prog.items.last_mut() {
             f.name = repl_main.clone();
         }
-        resolve::prepare_repl(&mut prog).map_err(|e| resolve::render_error("<repl>", &src, &e))?;
+        resolve::prepare_repl(&mut prog, &self.options)
+            .map_err(|e| resolve::render_error("<repl>", &src, &e))?;
         macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
@@ -503,7 +510,7 @@ mod tests {
 
     #[test]
     fn session_defn_then_call() {
-        let mut s = Session::new();
+        let mut s = Session::new(ResolveOptions::default());
         assert_eq!(
             s.eval("(defn add [x: i32, y: i32] -> i32 (+ x y))")
                 .unwrap(),
@@ -515,13 +522,13 @@ mod tests {
 
     #[test]
     fn session_expr_only() {
-        let mut s = Session::new();
+        let mut s = Session::new(ResolveOptions::default());
         assert_eq!(s.eval("(+ 10 32)").unwrap(), "");
     }
 
     #[test]
     fn session_unit_expression_succeeds() {
-        let mut s = Session::new();
+        let mut s = Session::new(ResolveOptions::default());
         // `(println "hi")` has type unit and must evaluate instead of failing
         // to typecheck inside the result-printing wrapper.
         assert_eq!(s.eval(r#"(println "hi")"#).unwrap(), "");
@@ -529,7 +536,7 @@ mod tests {
 
     #[test]
     fn session_non_printable_expression_succeeds() {
-        let mut s = Session::new();
+        let mut s = Session::new(ResolveOptions::default());
         assert_eq!(s.eval("(vec i32)").unwrap(), "");
         assert_eq!(s.eval("(box 1)").unwrap(), "");
     }

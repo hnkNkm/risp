@@ -25,6 +25,9 @@ use std::process::Command;
 #[derive(ClapParser)]
 #[command(name = "risp", about = "Risp language compiler")]
 struct Cli {
+    /// Add a module search directory (repeatable; searched before RISP_PATH)
+    #[arg(short = 'I', long = "include", value_name = "DIR", global = true)]
+    include: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -59,7 +62,11 @@ fn main() {
 /// Run the requested command. The returned error string is already formatted
 /// for terminal display (may be a multi-line diagnostic ending in `\n`).
 fn run(cli: Cli) -> Result<(), String> {
-    match cli.cmd {
+    let Cli { include, cmd } = cli;
+    let options = resolve::ResolveOptions {
+        include_dirs: resolve::build_include_dirs(&include),
+    };
+    match cmd {
         Cmd::EmitAst { input } => {
             let (src, file) = load(&input)?;
             let prog = parser::parse(&src).map_err(|e| render_frontend(&file, &src, &e))?;
@@ -68,7 +75,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::EmitLlvm { input } => {
             let (src, file) = load(&input)?;
             let mut prog = parser::parse(&src).map_err(|e| render_frontend(&file, &src, &e))?;
-            resolve::resolve(&mut prog, &input, &src)
+            resolve::resolve_with_options(&mut prog, &input, &src, &options)
                 .map_err(|e| render_resolve(&file, &src, &e))?;
             macroexpand::expand(&mut prog).map_err(|e| render_macro(&file, &src, &e))?;
             let mut tyck = typeck::TypeCk::new();
@@ -82,10 +89,10 @@ fn run(cli: Cli) -> Result<(), String> {
             print!("{}", cg.module.print_to_string().to_string());
         }
         Cmd::Build { input, output } => {
-            build(&input, output.as_deref())?;
+            build(&input, output.as_deref(), &options)?;
         }
         Cmd::Run { input } => {
-            let out = build(&input, None)?;
+            let out = build(&input, None, &options)?;
             // Ensure relative path is invokable
             let exec = if out.is_absolute() {
                 out
@@ -98,7 +105,7 @@ fn run(cli: Cli) -> Result<(), String> {
             std::process::exit(status.code().unwrap_or(1));
         }
         Cmd::Repl => {
-            repl::run()?;
+            repl::run(options)?;
         }
     }
     Ok(())
@@ -143,10 +150,15 @@ fn render_resolve(file: &str, src: &str, e: &resolve::ResolveError) -> String {
     resolve::render_error(file, src, e)
 }
 
-fn build(input: &Path, output: Option<&Path>) -> Result<PathBuf, String> {
+fn build(
+    input: &Path,
+    output: Option<&Path>,
+    options: &resolve::ResolveOptions,
+) -> Result<PathBuf, String> {
     let (src, file) = load(input)?;
     let mut prog = parser::parse(&src).map_err(|e| render_frontend(&file, &src, &e))?;
-    resolve::resolve(&mut prog, input, &src).map_err(|e| render_resolve(&file, &src, &e))?;
+    resolve::resolve_with_options(&mut prog, input, &src, options)
+        .map_err(|e| render_resolve(&file, &src, &e))?;
     macroexpand::expand(&mut prog).map_err(|e| render_macro(&file, &src, &e))?;
     let mut tyck = typeck::TypeCk::new();
     tyck.check(&mut prog)
