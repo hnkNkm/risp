@@ -9,7 +9,7 @@ use inkwell::IntPredicate;
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
-use inkwell::module::Module;
+use inkwell::module::{Linkage, Module};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue,
@@ -2580,8 +2580,13 @@ impl<'ctx> Codegen<'ctx> {
             stack_depth,
         });
         self.builder.position_at_end(body_bb);
-        let _ = self.emit_expr(body)?;
+        let v = self.emit_expr(body)?;
         if !self.block_terminated() {
+            if let (Some(dty), Some(sv)) = (body.ty.as_ref(), v)
+                && self.needs_drop(dty)
+            {
+                self.emit_drop(sv, dty)?;
+            }
             self.builder
                 .build_unconditional_branch(cond_bb)
                 .map_err(|e| CodegenError::Llvm(e.to_string()))?;
@@ -2612,8 +2617,13 @@ impl<'ctx> Codegen<'ctx> {
             stack_depth,
         });
         self.builder.position_at_end(body_bb);
-        let _ = self.emit_expr(body)?;
+        let v = self.emit_expr(body)?;
         if !self.block_terminated() {
+            if let (Some(dty), Some(sv)) = (body.ty.as_ref(), v)
+                && self.needs_drop(dty)
+            {
+                self.emit_drop(sv, dty)?;
+            }
             self.builder
                 .build_unconditional_branch(body_bb)
                 .map_err(|e| CodegenError::Llvm(e.to_string()))?;
@@ -3294,10 +3304,13 @@ impl<'ctx> Codegen<'ctx> {
     fn intern_str(&mut self, s: &str) -> PointerValue<'ctx> {
         let name = format!(".str{}", self.str_count);
         self.str_count += 1;
-        let global = self
-            .builder
-            .build_global_string_ptr(s, &name)
-            .expect("global string");
+        let bytes = s.as_bytes();
+        let arr_ty = self.context.i8_type().array_type(bytes.len() as u32 + 1);
+        let global = self.module.add_global(arr_ty, None, &name);
+        global.set_initializer(&self.context.const_string(bytes, true));
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        global.set_unnamed_addr(true);
         global.as_pointer_value()
     }
 

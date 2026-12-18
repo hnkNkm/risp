@@ -1,0 +1,7 @@
+; Extra shorthand enum payload tokens must fail parsing with explicit-syntax guidance.
+;;! error_at: 5:33
+;;! error_contains: use explicit `Variant: Type` syntax
+
+(enum Shape Circle f64 Rect f64 f64)
+
+(defn main [] -> i32 0)

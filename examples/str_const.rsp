@@ -1,0 +1,20 @@
+; Compile-time string constants work in print, len, concat, equality, and multiple uses.
+;;! stdout: hello, const
+;;! stdout: 12
+;;! stdout: hello, const!
+;;! stdout: true
+;;! stdout: true
+;;! stdout: true
+;;! exit: 0
+
+(def S: str "hello, const")
+
+(defn main [] -> i32
+  (do
+    (println S)
+    (println (str-len S))
+    (println (str-concat S "!"))
+    (println (= S "hello, const"))
+    (println (= S S))
+    (println (if (= (str-len S) 12) true false))
+    0))

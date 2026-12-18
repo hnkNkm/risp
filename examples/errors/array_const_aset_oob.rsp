@@ -1,0 +1,9 @@
+; Constant negative out-of-bounds aset! is rejected at compile time.
+;;! error_at: 8:16
+;;! error_contains: array index -1 out of bounds for array of length 3
+
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3)]
+    (do
+      (aset! a -1 9)
+      0)))

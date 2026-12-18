@@ -1,0 +1,34 @@
+; Discarded owned loop-body results must be dropped each iteration (Rc/Weak proof).
+;;! stdout: ok: while-result-drop
+;;! stdout: ok: loop-result-drop
+;;! exit: 0
+
+(defn check-while [] -> bool
+  (let [a: (Rc i32) (rc 1), w: (Weak i32) (downgrade a), i: i32 0]
+    (do
+      (while (< i 1)
+        (do
+          (set! i (+ i 1))
+          (rc-clone a)))
+      (set! a (rc 2))
+      (rc-is-null (upgrade w)))))
+
+(defn check-loop [] -> bool
+  (let [a: (Rc i32) (rc 1), w: (Weak i32) (downgrade a), i: i32 0]
+    (do
+      (loop
+        (do
+          (if (< i 1)
+            (set! i (+ i 1))
+            (break))
+          (rc-clone a)))
+      (set! a (rc 2))
+      (rc-is-null (upgrade w)))))
+
+(defn main [] -> i32
+  (if (and (check-while) (check-loop))
+    (do
+      (println "ok: while-result-drop")
+      (println "ok: loop-result-drop")
+      0)
+    (do (println "FAIL: loop-result-drop") 1)))
