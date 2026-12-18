@@ -4,8 +4,8 @@
 //! abort inside the produced executable, never inside the test harness.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -304,4 +304,121 @@ fn in_bounds_array_access_still_works() {
     assert!(success, "stdout={stdout:?} stderr={stderr:?}");
     assert_eq!(code, Some(0));
     assert_eq!(stdout.trim(), "ok");
+}
+
+fn run_in_fresh_cwd(tag: &str, src: &str) -> (TempDir, Output, PathBuf, PathBuf) {
+    let tmp = TempDir::new(tag);
+    let work = tmp.0.join("work");
+    let temp_root = tmp.0.join("tmp");
+    fs::create_dir_all(&work).expect("create work dir");
+    fs::create_dir_all(&temp_root).expect("create isolated temp dir");
+    fs::write(work.join("main.rsp"), src).expect("write source");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_risp"))
+        .arg("run")
+        .arg("main.rsp")
+        .current_dir(&work)
+        .env("TMPDIR", &temp_root)
+        .output()
+        .expect("spawn risp run");
+    (tmp, out, work, temp_root)
+}
+
+fn assert_only_source(work: &Path) {
+    let mut entries: Vec<_> = fs::read_dir(work)
+        .expect("read work dir")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["main.rsp"],
+        "unexpected files in cwd: {entries:?}"
+    );
+}
+
+fn assert_temp_clean(temp_root: &Path) {
+    let entries: Vec<_> = fs::read_dir(temp_root)
+        .expect("read temp dir")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(entries.is_empty(), "leftover temp artifacts: {entries:?}");
+}
+
+#[test]
+fn run_success_leaves_only_source_in_cwd() {
+    let src = r#"
+(defn main [] -> i32
+  (do (println "ok") 0))
+"#;
+    let (_tmp, out, work, temp_root) = run_in_fresh_cwd("run-success", src);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    assert_only_source(&work);
+    assert_temp_clean(&temp_root);
+}
+
+#[test]
+fn run_runtime_abort_reports_diagnostic_and_signal() {
+    let src = r#"
+(defn main [] -> i32
+  (let [a: (Array i32 3) (array i32 1 2 3), i: i32 5]
+    (aget a i)))
+"#;
+    let (_tmp, out, work, temp_root) = run_in_fresh_cwd("run-abort", src);
+    assert!(!out.status.success(), "expected runtime abort");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("risp runtime error"), "stderr={stderr}");
+    assert!(
+        stderr.contains("array index 5 out of bounds"),
+        "stderr={stderr}"
+    );
+    #[cfg(unix)]
+    {
+        assert!(stderr.contains("killed by signal"), "stderr={stderr}");
+        assert!(stderr.contains("SIGABRT"), "stderr={stderr}");
+        assert!(stderr.contains("(6)"), "stderr={stderr}");
+    }
+    assert_only_source(&work);
+    assert_temp_clean(&temp_root);
+}
+
+#[test]
+fn run_propagates_nonzero_exit_code() {
+    let src = r#"
+(defn main [] -> i32 7)
+"#;
+    let (_tmp, out, work, temp_root) = run_in_fresh_cwd("run-exit7", src);
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(7));
+    assert_only_source(&work);
+    assert_temp_clean(&temp_root);
+}
+
+#[test]
+fn run_compile_error_leaves_no_artifacts() {
+    let src = r#"
+(defn main [] -> i32 (+ 1 true))
+"#;
+    let (_tmp, out, work, temp_root) = run_in_fresh_cwd("run-compile-error", src);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error:"), "stderr={stderr}");
+    assert_only_source(&work);
+    assert_temp_clean(&temp_root);
 }

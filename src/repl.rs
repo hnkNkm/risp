@@ -671,7 +671,7 @@ fn worker_status_result(status: ExitStatus) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn signal_name(signal: i32) -> Option<&'static str> {
+pub(crate) fn signal_name(signal: i32) -> Option<&'static str> {
     let sigbus = if cfg!(any(
         target_os = "macos",
         target_os = "ios",
