@@ -182,7 +182,7 @@ impl Session {
         trial.push(input.to_string());
         let src = trial.join("\n");
         let mut prog = parser::parse(&src).map_err(|e| render_frontend("<repl>", &src, &e))?;
-        resolve::prepare_repl(&mut prog).map_err(|e| plain(e))?;
+        resolve::prepare_repl(&mut prog).map_err(|e| resolve::render_error("<repl>", &src, &e))?;
         macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
@@ -238,7 +238,7 @@ impl Session {
         if let Some(TopLevel::Function(f)) = prog.items.last_mut() {
             f.name = repl_main.clone();
         }
-        resolve::prepare_repl(&mut prog).map_err(plain)?;
+        resolve::prepare_repl(&mut prog).map_err(|e| resolve::render_error("<repl>", &src, &e))?;
         macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)

@@ -45,7 +45,7 @@ lint / format: `cargo clippy` / `cargo fmt`。
 | Parser | `src/parser.rs` | 手書き再帰下降。トップレベルは `parse_toplevel`、特殊形式は `parse_expr` で分岐 |
 | AST | `src/ast.rs` | `Type` / `ExprKind` / `TopLevel`。関数呼び出し・builtin・struct/enum 構築はすべて `Call` に集約。`Expr.ty` に型検査結果が入る |
 | Builtins | `src/builtins.rs` | 組み込み呼び出し形式の単一情報源（`Arity` / `Operands` / `Lowering`）。typeck / codegen / macroexpand が共有。`SPECIAL_FORMS` もここで定義 |
-| Resolve | `src/resolve.rs` | `(import name)` で同ディレクトリの `name.rsp` を読み込み、`name/` 接頭辞でマージ |
+| Resolve | `src/resolve.rs` | `(import name)` で同ディレクトリの `name.rsp` を読み込み、`name/` 接頭辞でマージ。`name` は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントのみ、循環・同名衝突は正規化パスで判定、import先のエラーは元ファイルの位置で表示 |
 | MacroExpand | `src/macroexpand.rs` | 型検査前に展開。引数を先に展開し、テンプレート導入の `let`/`match` 束縛を gensym で衛生化（自由識別子は呼び出し側解決）。重複引数・名前衝突・arity・`set!` 対象・展開深さを検証 |
 | TypeCk | `src/typeck.rs` | 型検査 + 所有権/借用検査 + 予約名/unit値位置/重複引数/前方参照/main シグネチャ/単相化上限の検証。builtin の分岐は `check_call` |
 | Codegen | `src/codegen.rs` | 最大のファイル。IR 生成 + drop/retain + TCO。HashMap 走査に依存する IR 生成順（drop 関数本体など）はソートして決定的にする |

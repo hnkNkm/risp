@@ -172,7 +172,7 @@ ok: f64 cmp
   (if cond body (do)))
 (when true (println "ok"))
 
-;; モジュール（1ファイル = 1モジュール。任意の先頭 `(module name)`）
+;; モジュール（1ファイル = 1モジュール。任意の先頭 `(module name)`。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメント）
 ;; math.rsp:
 ;;   (module math)
 ;;   (defn add [x: i32, y: i32] -> i32 (+ x y))
@@ -235,7 +235,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | trait | `(trait Name (method [self ...] -> T)*)` / `(impl Name for T ...)`（静的ディスパッチ。先頭引数は bare `self` 可） |
 | ジェネリクス | `(defn f [T] [x: T] -> T ...)` / `(defn f [T: Trait] [x: T] -> ...)`（呼び出し時に単相化。struct/enum は未対応） |
 | マクロ | `(defmacro name [params] template)`（型検査前に展開。テンプレート導入の `let`/`match` 束縛は衛生化、自由識別子は呼び出し側解決。重複引数・名前衝突・arity・再帰展開深さを検証） |
-| モジュール | `(module name)` / `(import name)`（同ディレクトリの `name.rsp` を読込。定義は `name/` 接頭辞。REPL では import 不可） |
+| モジュール | `(module name)` / `(import name)`（同ディレクトリの `name.rsp` を読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。REPL では import 不可） |
 | FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換） |
 | 文字列 | `str-concat` / `str-len`（`str` は Rc） |
 | I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`） |
