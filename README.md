@@ -53,7 +53,7 @@ ok: f64 cmp
 - 数値・`bool`・固定長配列・`str` / `(Rc T)` / `(Weak T)`（共有）・`unit` は **Copy**（使用してもムーブしない。`str`/`Rc`/`Weak` は retain）
 - `struct` / `enum`（`Named`）、`(Box T)`、`(Vec T)` は **ムーブ**（消費時に alloca を zero し、スコープ終端 drop と二重解放しない）
 - `(set! x v)` は旧値を drop して再束縛（ムーブ済みフラグもクリア）
-- `(borrow x)` で共有借用 `(Ref T)`（表示は `&T`、ムーブしない）。`(field e f)` はローカル/`(Ref T)` を GEP。関数引数に `(Ref T)` 可
+- `(borrow x)` で共有借用 `(Ref T)`（表示は `&T`、ムーブしない）。`(field e f)` はローカル/`(Ref T)` を GEP。関数引数に `(Ref T)` 可。一時的な `(borrow x)` はその式・呼び出しの間だけ有効で、`let` 束縛した `(Ref T)` はスコープ終端まで借用を保持する（エイリアスは同じ借用トークンを共有）
 - **関数から `(Ref T)` は返せない**。`(Ref T)` を ADT フィールド／グローバルには置けない → 「呼び出しを超えて参照を延命できない」を制限付きで保証
 - **`str`**（`risp_str_*`）と **`(Rc T)`**（`risp_rc_*`）は参照カウント。payload drop は strong==0 時に codegen が `emit_drop`
 - **`str` の比較**は `=` / `!=` による内容比較（`risp_str_eq`）のみ。`<` などの順序比較は拒否される。実行時に NUL 終端されるため `\0` エスケープは不可
