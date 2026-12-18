@@ -319,6 +319,19 @@ pub fn prepare_repl_with_sources(
     options: &ResolveOptions,
     sources: &mut SourceMap,
 ) -> Result<(), ResolveError> {
+    let mut aliases = HashSet::new();
+    prepare_repl_with_sources_and_aliases(prog, options, sources, &mut aliases)
+}
+
+/// Like [`prepare_repl_with_sources`], also reporting the bare top-level
+/// aliases introduced by REPL re-exports (used to keep synthetic REPL wrapper
+/// names collision-free).
+pub fn prepare_repl_with_sources_and_aliases(
+    prog: &mut Program,
+    options: &ResolveOptions,
+    sources: &mut SourceMap,
+    aliases_out: &mut HashSet<String>,
+) -> Result<(), ResolveError> {
     let entry_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let entry_path = entry_dir.join("<repl>");
     let mut imports = Vec::new();
@@ -367,6 +380,13 @@ pub fn prepare_repl_with_sources(
     merged.append(&mut kept);
     apply_alias_rewrites(&resolver, &mut merged, entry_start);
     prog.items = merged;
+    aliases_out.extend(
+        resolver
+            .aliases
+            .keys()
+            .filter(|alias| !alias.contains('/'))
+            .cloned(),
+    );
     Ok(())
 }
 

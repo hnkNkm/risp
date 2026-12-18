@@ -108,7 +108,11 @@ fn run(cli: Cli) -> Result<(), String> {
             std::process::exit(status.code().unwrap_or(1));
         }
         Cmd::Repl => {
-            repl::run(options)?;
+            if std::env::var_os("RISP_REPL_WORKER").is_some() {
+                repl::run_worker(options)?;
+            } else {
+                repl::run(options)?;
+            }
         }
     }
     Ok(())
