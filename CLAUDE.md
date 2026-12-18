@@ -56,7 +56,7 @@ lint / format: `cargo clippy` / `cargo fmt`。
 ### メモリ管理（typeck と codegen をまたぐ）
 
 - Copy 型: 数値 / bool / Array / str / Rc / Weak / unit（str/Rc/Weak は使用時 retain）。ムーブ型: `Named`(struct/enum) / `Box` / `Vec` — typeck の `is_move_type` と `Local.moved` フラグで検査
-- `Vec` 要素型は `i32` / `i64` / `f32` / `f64` / `bool` / `str`（`Type::is_vec_elem_allowed` で typeck と ADT フィールド検証を共有）。codegen は要素の LLVM サイズを `risp_vec_new` に渡し、型付きスロットへ store/load する。`str` 要素は `vget` で retain し（一時 Vec の drop より前）、`Vec` の drop では全要素を release してから `risp_vec_free_raw` を呼ぶ。`Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` 要素は未対応（Box/Named/Vec は将来の `vpop!`/`vget-ref` API 待ち、`Rc`/`Weak` は後続）
+- `Vec` 要素型は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`（Rc/Weak の内側は数値/`bool`/`str`/`Named`/`Box`/`Rc`/`Vec` の payload-safe な型のみ。Rc/Weak 内の `unit`/`Array`/`Ref`/ネスト `Weak` は不可）。`Type::is_vec_elem_allowed` で typeck と ADT フィールド検証を共有。codegen は要素の LLVM サイズを `risp_vec_new` に渡し、型付きスロットへ store/load する。`str`/`Rc`/`Weak` 要素は `vget` で retain し（一時 Vec の drop より前）、`Vec` の drop では全要素を release してから `risp_vec_free_raw` を呼ぶ。直接の `Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` 要素は未対応（Box/Named/Vec は将来の `vpop!`/`vget-ref` API 待ち）
 - codegen 側の機構: `needs_drop` / `emit_drop` / `emit_retain` / `store_owned` / `load_owned`（Move=take で alloca を zero、Place=観測のみ）。再帰 enum は `emit_drop_fn_bodies` が名前付き drop 関数を生成してコンパイル時再帰を回避
 - `(Ref T)`（表示は `&T`、パーサ構文は `(Ref T)` のみ）は関数から返せず、ADT フィールド/グローバルにも置けない（延命禁止の制限付き保証）
 - 型・名前検証: 予約名（builtin / special form / 型キーワード / `__`・`risp_` 接頭辞）は定義・trait/impl メソッド名で拒否。`unit` は値位置（引数・`let` 束縛・ADT フィールド/ペイロード・ラッパー内側・ジェネリクス型引数・trait impl 対象）で拒否し、戻り値/式結果は可。引数・フィールド・variant の重複を拒否し、struct/enum の前方参照は宣言先行登録の 2 パスで解決。`main` は `[] -> i32` 必須で実際のシグネチャを診断に含める

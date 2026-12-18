@@ -1,0 +1,136 @@
+; Vec of Rc/Weak elements: vget retains, Vec/struct drop releases correctly.
+;;! stdout: vlen=6
+;;! stdout: growth-live=alive
+;;! stdout: growth-dead=dead
+;;! stdout: temp-vget=alive
+;;! stdout: temp-orig-dropped=dead
+;;! stdout: vget-clone-live=alive
+;;! stdout: vget-clone-dead=dead
+;;! stdout: weak-live=alive
+;;! stdout: weak-dead=dead
+;;! stdout: holder-live=alive
+;;! stdout: holder-dead=dead
+;;! stdout: weak-holder-live=alive
+;;! stdout: weak-holder-dead=dead
+;;! exit: 0
+
+(struct Point [x: i32, y: i32])
+(struct RcHolder [items: (Vec (Rc Point))])
+(struct WeakHolder [items: (Vec (Weak i32))])
+
+(defn temp-vget-rc [] -> (Rc i32)
+  (let [v: (Vec (Rc i32)) (vec (Rc i32))]
+    (do
+      (vpush! v (rc 42))
+      (vget v 0))))
+
+(defn make-rc-holder [] -> RcHolder
+  (let [p: (Rc Point) (rc (Point 1 2))
+        items: (Vec (Rc Point)) (vec (Rc Point))]
+    (do
+      (vpush! items p)
+      (vpush! items (rc-clone p))
+      (RcHolder items))))
+
+(defn make-weak-holder [a: (Rc i32)] -> WeakHolder
+  (let [items: (Vec (Weak i32)) (vec (Weak i32))]
+    (do
+      (vpush! items (downgrade a))
+      (vpush! items (downgrade a))
+      (WeakHolder items))))
+
+(defn test-growth [] -> i32
+  (let [a: (Rc i32) (rc 100)
+        w: (Weak i32) (downgrade a)
+        v: (Vec (Rc i32)) (vec (Rc i32))]
+    (do
+      (vpush! v a)
+      (vpush! v (rc-clone a))
+      (vpush! v (rc-clone a))
+      (vpush! v (rc-clone a))
+      (vpush! v (rc-clone a))
+      (vpush! v (rc-clone a))
+      (print "vlen=")
+      (println (vlen v))
+      (set! a (rc 0))
+      (print "growth-live=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      (set! v (vec (Rc i32)))
+      (print "growth-dead=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      0)))
+
+(defn test-temp-vget [] -> i32
+  (let [r: (Rc i32) (temp-vget-rc)
+        w: (Weak i32) (downgrade r)]
+    (do
+      (print "temp-vget=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      (set! r (rc 0))
+      (print "temp-orig-dropped=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      0)))
+
+(defn test-vget-retain [] -> i32
+  (let [a: (Rc i32) (rc 10)
+        w: (Weak i32) (downgrade a)
+        v: (Vec (Rc i32)) (vec (Rc i32))]
+    (do
+      (vpush! v (rc-clone a))
+      (vpush! v a)
+      (let [g: (Rc i32) (vget v 0)]
+        (do
+          (set! a (rc 0))
+          (set! v (vec (Rc i32)))
+          (print "vget-clone-live=")
+          (println (if (rc-is-null (upgrade w)) "dead" "alive"))))
+      (print "vget-clone-dead=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      0)))
+
+(defn test-weak-vec [] -> i32
+  (let [a: (Rc i32) (rc 7)
+        wv: (Vec (Weak i32)) (vec (Weak i32))]
+    (do
+      (vpush! wv (downgrade a))
+      (vpush! wv (downgrade a))
+      (print "weak-live=")
+      (println (if (rc-is-null (upgrade (vget wv 0))) "dead" "alive"))
+      (set! a (rc 0))
+      (print "weak-dead=")
+      (println (if (rc-is-null (upgrade (vget wv 1))) "dead" "alive"))
+      0)))
+
+(defn test-rc-holder [] -> i32
+  (let [h: RcHolder (make-rc-holder)
+        w: (Weak Point) (downgrade (vget (field h items) 0))]
+    (do
+      (print "holder-live=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      (set! h (RcHolder (vec (Rc Point))))
+      (print "holder-dead=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      0)))
+
+(defn test-weak-holder [] -> i32
+  (let [a: (Rc i32) (rc 55)
+        w: (Weak i32) (downgrade a)
+        h: WeakHolder (make-weak-holder a)]
+    (do
+      (set! h (WeakHolder (vec (Weak i32))))
+      (print "weak-holder-live=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      (set! a (rc 0))
+      (print "weak-holder-dead=")
+      (println (if (rc-is-null (upgrade w)) "dead" "alive"))
+      0)))
+
+(defn main [] -> i32
+  (do
+    (test-growth)
+    (test-temp-vget)
+    (test-vget-retain)
+    (test-weak-vec)
+    (test-rc-holder)
+    (test-weak-holder)
+    0))

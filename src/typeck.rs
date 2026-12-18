@@ -2435,6 +2435,121 @@ mod tests {
     }
 
     #[test]
+    fn vec_rc_weak_elements_allow_payload_safe_inners() {
+        for ty in [
+            "(Rc i32)",
+            "(Weak i32)",
+            "(Rc Point)",
+            "(Weak Point)",
+            "(Rc (Box Point))",
+            "(Rc (Rc Point))",
+            "(Weak (Vec i32))",
+        ] {
+            let src = format!(
+                r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec {ty}) (vec {ty})]
+    0))
+"#
+            );
+            assert!(check_src(&src).is_ok(), "type {ty} should be allowed: {src}");
+        }
+
+        let adt_and_generic = r#"
+(struct Point [x: i32])
+(struct Holder [items: (Vec (Rc Point))])
+(enum Maybe None Items (Vec (Weak i32)))
+(defn identity [T] [x: T] -> T x)
+(defn main [] -> i32
+  (let [h: Holder (Holder (vec (Rc Point)))
+        m: Maybe (Items (vec (Weak i32)))
+        v: (Vec (Rc i64)) (vec (Rc i64))
+        same: (Vec (Rc i64)) (identity v)]
+    0))
+"#;
+        assert!(
+            check_src(adt_and_generic).is_ok(),
+            "ADT fields and generic concrete Vec Rc should be allowed"
+        );
+    }
+
+    #[test]
+    fn vec_rc_weak_elements_reject_invalid_inners() {
+        let cases = [
+            ("rc-unit", "(Rc unit)", "(Rc unit)"),
+            ("rc-array", "(Rc (Array i32 2))", "(Rc (Array i32 2))"),
+            ("rc-ref", "(Rc (Ref Point))", "(Rc &Point)"),
+            ("rc-weak", "(Rc (Weak i32))", "(Rc (Weak i32))"),
+            ("weak-weak", "(Weak (Weak i32))", "(Weak (Weak i32))"),
+            ("weak-rc-unit", "(Weak (Rc unit))", "(Weak (Rc unit))"),
+            ("rc-box-weak", "(Rc (Box (Weak i32)))", "(Rc (Box (Weak i32)))"),
+            (
+                "rc-vec-weak",
+                "(Rc (Vec (Weak (Weak i32))))",
+                "(Rc (Vec (Weak (Weak i32))))",
+            ),
+        ];
+        for (label, ty, displayed) in cases {
+            let src = format!(
+                r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec {ty}) (vec {ty})]
+    0))
+"#
+            );
+            let err = check_src(&src).expect_err(label);
+            match err {
+                TypeError::BadOperand { op, ty: bad, span } => {
+                    assert_eq!(op, "Vec", "{label}");
+                    assert_eq!(bad.to_string(), displayed, "{label}");
+                    assert!(span.end > span.start, "{label}: empty error span");
+                }
+                other => panic!("{label}: expected BadOperand, got {other:?}"),
+            }
+        }
+
+        let field = r#"
+(struct Point [x: i32])
+(struct Bad [items: (Vec (Rc unit))])
+(defn main [] -> i32 0)
+"#;
+        match check_src(field).expect_err("struct field Vec Rc unit") {
+            TypeError::BadAdtField(ty, span) => {
+                assert_eq!(ty.to_string(), "(Vec (Rc unit))");
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected BadAdtField, got {other:?}"),
+        }
+
+        let payload = r#"
+(enum Bad None Items (Vec (Weak (Weak i32))))
+(defn main [] -> i32 0)
+"#;
+        assert!(
+            matches!(
+                check_src(payload).expect_err("enum payload Vec Weak Weak"),
+                TypeError::BadAdtField(_, _)
+            ),
+            "enum payload should reject nested Weak Vec element via BadAdtField"
+        );
+
+        let ctor = r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec (Rc unit))]
+    0))
+"#;
+        assert!(
+            matches!(
+                check_src(ctor).expect_err("VecNew invalid Rc inner"),
+                TypeError::BadOperand { ref op, .. } if op == "Vec" || op == "vec"
+            ),
+            "VecNew should reject invalid Rc inner via BadOperand"
+        );
+    }
+
+    #[test]
     fn str_equality_is_allowed_but_ordering_is_not() {
         for op in ["=", "!="] {
             let src = format!(r#"(defn main [] -> i32 (if ({op} "a" "b") 0 1))"#);
