@@ -4906,7 +4906,7 @@ mod tests {
 (enum Choice A B)
 (defn main [] -> i32
   (let [v: (Vec i32) (vec i32)]
-    (let [n: i32 (vlen (match (A) (A) v (B) v))]
+    (let [n: i32 (vlen (match (A) (A v) (B v)))]
       (vlen v))))
 "#,
             ),
@@ -4975,7 +4975,7 @@ mod tests {
 (enum Choice A B)
 (defn main [] -> i32
   (let [v: (Vec i32) (vec i32)]
-    (vlen (match (A) (A) v (B) v))))
+    (vlen (match (A) (A v) (B v)))))
 "#,
             r#"
 (defn main [] -> i32
@@ -5048,7 +5048,7 @@ mod tests {
 (struct H [x: i32])
 (defn main [] -> i32
   (let [p: H (H 10)]
-    (let [v: i32 (field (match (A) (A) p (B) p) x)]
+    (let [v: i32 (field (match (A) (A p) (B p)) x)]
       (+ v (field p x)))))
 "#,
             ),
