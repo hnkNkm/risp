@@ -1,0 +1,6 @@
+; Arrays cannot cross the C ABI boundary.
+;;! error_at: 5:18
+;;! error_contains: extern parameter/return type (Array i32 3) is not supported
+
+(extern "C" bad [a: (Array i32 3)] -> i32)
+(defn main [] -> i32 0)

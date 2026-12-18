@@ -40,7 +40,7 @@ ok: f64 cmp
 | `f64` | 64bit浮動小数点 |
 | `bool` | 真偽値 |
 | `str` | 動的文字列（参照カウント / `runtime/risp_rt.c`） |
-| `(Array T N)` | 固定長配列（要素は数値 / `bool`。ローカルのみ。代入は参照意味論） |
+| `(Array T N)` | 固定長配列（要素は `i32` / `i64` / `f32` / `f64` / `bool`。関数・trait/impl メソッド・ジェネリクスの引数/戻り値可。値渡しの Copy で、`let` / `set!` / 引数 / 戻り値は要素をコピーし、呼び出し先の `aset!` は呼び出し元に影響しない。`extern "C"` / ADT フィールド・ペイロード / `Box`・`Rc`・`Weak`・`Vec` の要素型は不可） |
 | 名前付き型 | `struct` / `enum`（フィールド・ペイロードは数値 / `bool` / `str` / `Box` / `Rc` / `Weak` / `Vec`）。値渡しでムーブ |
 | `(Box T)` | 一意所有のヒープ箱。`(box e)` / `(unbox e)`。ムーブのみ。再帰 ADT 可（`(Box SelfName)`） |
 | `(Vec T)` | 一意所有の動的配列。要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`（Rc/Weak の内側は数値・`bool`・`str`・`Named`・`Box`・`Rc`・`Vec`。`unit` / `Array` / `Ref` / ネスト `Weak` は不可）。`(vec T)` / `vpush!` / `vget` / `vlen`。直接の `Box` / `Named` / `Vec` 等の要素は未対応 |
@@ -50,7 +50,7 @@ ok: f64 cmp
 
 ### メモリ管理
 
-- 数値・`bool`・固定長配列・`str` / `(Rc T)` / `(Weak T)`（共有）・`unit` は **Copy**（使用してもムーブしない。`str`/`Rc`/`Weak` は retain）
+- 数値・`bool`・固定長配列・`str` / `(Rc T)` / `(Weak T)`（共有）・`unit` は **Copy**（使用してもムーブしない。`str`/`Rc`/`Weak` は retain）。固定長配列は LLVM の first-class aggregate `[N x T]` として値渡しされ、`let` / `set!` / 関数引数 / 戻り値で要素がコピーされる（参照を共有しない）
 - `struct` / `enum`（`Named`）、`(Box T)`、`(Vec T)` は **ムーブ**（消費時に alloca を zero し、スコープ終端 drop と二重解放しない）
 - `(set! x v)` は旧値を drop して再束縛（ムーブ済みフラグもクリア）
 - `(borrow x)` で共有借用 `(Ref T)`（表示は `&T`、ムーブしない）。`(field e f)` はローカル/`(Ref T)` を GEP。関数引数に `(Ref T)` 可。一時的な `(borrow x)` はその式・呼び出しの間だけ有効で、`let` 束縛した `(Ref T)` はスコープ終端まで借用を保持する（エイリアスは同じ借用トークンを共有）
@@ -100,11 +100,14 @@ ok: f64 cmp
 (loop
   (if done (break) (set! i (+ i 1))))
 
-;; 固定長配列
+;; 固定長配列（関数の引数・戻り値も可。値渡しでコピー）
+(defn sum3 [a: (Array i32 3)] -> i32
+  (+ (aget a 0) (+ (aget a 1) (aget a 2))))
+
 (let [a: (Array i32 3) (array i32 1 2 3)]
   (do
     (aset! a 0 10)
-    (+ (aget a 0) (alen a))))
+    (+ (sum3 a) (alen a))))
 
 ;; 構造体（フィールドに str も可）
 (struct Point [x: i32, y: i32])
@@ -236,7 +239,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | キャスト | `(as T e)`（数値型間） |
 | 代入 | `(set! name value)`（ローカル / 仮引数。型は Unit） |
 | ループ | `(while cond body)` / `(loop body)` / `(break)`（値は Unit） |
-| 配列 | `(array T ...)` / `aget` / `aset!` / `alen`（関数の引数・戻り値には未対応） |
+| 配列 | `(array T ...)` / `aget` / `aset!` / `alen`（`(Array T N)` は関数・trait/impl・ジェネリクスの引数/戻り値可。値渡しでコピー。`extern "C"` / ADT / `Box` / `Rc` / `Weak` / `Vec` の要素型は不可） |
 | ADT | `(struct Name [f: T ...])` / `(enum Name V ...)`（省略形 `V T` と明示形 `V: T`。`(enum E A Point)` は unit variant 2 つ）/ `(field e f)` / `(match e ...)`（`str` / `Box` / `Rc` / `Weak` / `Vec` 可。Named は直接置けず `Box`/`Rc`/`Weak` 経由） |
 | Box | `(box e)` / `(unbox e)`（一意ヒープ。`(Box T)`） |
 | Vec | `(vec T)` / `vpush!` / `vget` / `vlen`（要素は `i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`。Rc/Weak の内側は payload-safe な型（数値/`bool`/`str`/`Named`/`Box`/`Rc`/`Vec`）のみ。ムーブ型。直接の `Box`/`Named`/`Vec`/`Ref`/`Array`/`unit` 要素は未対応） |
@@ -246,7 +249,7 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | ジェネリクス | `(defn f [T] [x: T] -> T ...)` / `(defn f [T: Trait] [x: T] -> ...)`（呼び出し時に単相化。struct/enum は未対応） |
 | マクロ | `(defmacro name [params] template)`（型検査前に展開。テンプレート導入の `let`/`match` 束縛は衛生化、自由識別子は呼び出し側解決。重複引数・名前衝突・arity・再帰展開深さを検証） |
 | モジュール | `(module name)` / `(import name)` / `(reexport target [as alias])`（`name.rsp` を importer ディレクトリ → エントリのディレクトリ → `-I/--include` の指定順 → `RISP_PATH` の順で検索し最初のヒットを読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。再エクスポートは `(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)` の 3 形式で、`目標mod/alias`（エントリ・REPL では bare alias）から canonical な `origmod/item` へのエイリアスを resolve 時に張る。定義は複製せず、参照・型・trait bound・impl の trait/for 型・match variant・マクロテンプレートをローカル束縛による shadow を考慮して書き換える。exports は自モジュールのトップレベルグローバル（Function / GenericFunction / Const / Extern / Struct / Enum 型+variant / Trait / DefMacro）と再エクスポート alias で、推移的な連鎖と未ロードモジュールの暗黙ロードに対応。自身/循環参照・未知 item・既存定義/別再エクスポートとの alias 衝突・予約名の alias・`(reexport mod as alias)` はエラー。REPL でも import/reexport 可） |
-| FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換） |
+| FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換。配列・ADT は不可） |
 | 文字列 | `str-concat` / `str-len`（`str` は Rc） |
 | I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`） |
 
@@ -418,6 +421,7 @@ cargo run -- run examples/hello.rsp
 - [x] `Vec` の要素型拡張（`i32` / `i64` / `f32` / `f64` / `bool` / `str` / `(Rc T)` / `(Weak T)`。Rc/Weak の内側は payload-safe な型のみ。`Box` / `Named` / `Vec` の直接要素は将来の `vpop!` / `vget-ref` API が必要）
 - [x] モジュール検索パスの拡張（`-I/--include` / `RISP_PATH`、REPL import 対応）
 - [x] 再エクスポート（`(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)`。resolve 時エイリアスで推移的連鎖・REPL 対応）
+- [x] 固定長配列の関数 ABI（`[N x T]` 集約の値渡し・コピー意味論。引数/戻り値・trait/impl・ジェネリクス対応。`extern "C"` / ADT / ラッパー要素は不可）
 
 ## ライセンス
 
