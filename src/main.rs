@@ -7,17 +7,19 @@ mod macroexpand;
 mod parser;
 mod repl;
 mod resolve;
+mod sourcemap;
 mod typeck;
 
 use clap::{Parser as ClapParser, Subcommand};
 use codegen::Codegen;
-use diagnostic::{Loc, render};
+use diagnostic::{Loc, render, render_in_map};
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
 };
 use parser::FrontendError;
+use sourcemap::SourceMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,12 +77,13 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::EmitLlvm { input } => {
             let (src, file) = load(&input)?;
             let mut prog = parser::parse(&src).map_err(|e| render_frontend(&file, &src, &e))?;
-            resolve::resolve_with_options(&mut prog, &input, &src, &options)
-                .map_err(|e| render_resolve(&file, &src, &e))?;
-            macroexpand::expand(&mut prog).map_err(|e| render_macro(&file, &src, &e))?;
+            let mut sources = SourceMap::with_entry(file.clone(), &src);
+            resolve::resolve_with_sources(&mut prog, &input, &src, &options, &mut sources)
+                .map_err(|e| resolve::render_error_map(&sources, &e))?;
+            macroexpand::expand(&mut prog).map_err(|e| render_macro(&sources, &e))?;
             let mut tyck = typeck::TypeCk::new();
             tyck.check(&mut prog)
-                .map_err(|e| render_typeck(&file, &src, &e))?;
+                .map_err(|e| render_typeck(&sources, &e))?;
             let context = Context::create();
             let mod_name = input.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
             let mut cg = Codegen::new(&context, mod_name);
@@ -132,22 +135,24 @@ fn render_frontend(file: &str, src: &str, e: &FrontendError) -> String {
     }
 }
 
-fn render_typeck(file: &str, src: &str, e: &typeck::TypeError) -> String {
+fn render_typeck(map: &SourceMap, e: &typeck::TypeError) -> String {
     match e.span() {
-        Some(s) => render(file, src, Loc::from_span(s), &e.to_string()),
-        None => format!("error: {e}\n  --> {file}\n"),
+        Some(s) => render_in_map(map, Loc::from_span(s), &e.to_string()),
+        None => format!(
+            "error: {e}\n  --> {}\n",
+            map.entry_name().unwrap_or("<unknown>")
+        ),
     }
 }
 
-fn render_macro(file: &str, src: &str, e: &macroexpand::MacroError) -> String {
+fn render_macro(map: &SourceMap, e: &macroexpand::MacroError) -> String {
     match e.span() {
-        Some(s) => render(file, src, Loc::from_span(s), &e.to_string()),
-        None => format!("error: {e}\n  --> {file}\n"),
+        Some(s) => render_in_map(map, Loc::from_span(s), &e.to_string()),
+        None => format!(
+            "error: {e}\n  --> {}\n",
+            map.entry_name().unwrap_or("<unknown>")
+        ),
     }
-}
-
-fn render_resolve(file: &str, src: &str, e: &resolve::ResolveError) -> String {
-    resolve::render_error(file, src, e)
 }
 
 fn build(
@@ -157,12 +162,13 @@ fn build(
 ) -> Result<PathBuf, String> {
     let (src, file) = load(input)?;
     let mut prog = parser::parse(&src).map_err(|e| render_frontend(&file, &src, &e))?;
-    resolve::resolve_with_options(&mut prog, input, &src, options)
-        .map_err(|e| render_resolve(&file, &src, &e))?;
-    macroexpand::expand(&mut prog).map_err(|e| render_macro(&file, &src, &e))?;
+    let mut sources = SourceMap::with_entry(file.clone(), &src);
+    resolve::resolve_with_sources(&mut prog, input, &src, options, &mut sources)
+        .map_err(|e| resolve::render_error_map(&sources, &e))?;
+    macroexpand::expand(&mut prog).map_err(|e| render_macro(&sources, &e))?;
     let mut tyck = typeck::TypeCk::new();
     tyck.check(&mut prog)
-        .map_err(|e| render_typeck(&file, &src, &e))?;
+        .map_err(|e| render_typeck(&sources, &e))?;
 
     let context = Context::create();
     let mod_name = input.file_stem().and_then(|s| s.to_str()).unwrap_or("main");

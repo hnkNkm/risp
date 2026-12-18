@@ -2,10 +2,11 @@
 
 use crate::ast::{Program, TopLevel};
 use crate::codegen::Codegen;
-use crate::diagnostic::{Loc, render};
+use crate::diagnostic::{Loc, render, render_in_map};
 use crate::macroexpand;
 use crate::parser::{self, FrontendError};
 use crate::resolve::{self, ResolveOptions};
+use crate::sourcemap::SourceMap;
 use crate::typeck::{self, TypeCk};
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
@@ -188,12 +189,13 @@ impl Session {
         trial.push(input.to_string());
         let src = trial.join("\n");
         let mut prog = parser::parse(&src).map_err(|e| render_frontend("<repl>", &src, &e))?;
-        resolve::prepare_repl(&mut prog, &self.options)
-            .map_err(|e| resolve::render_error("<repl>", &src, &e))?;
-        macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
+        let mut sources = SourceMap::with_entry("<repl>", &src);
+        resolve::prepare_repl_with_sources(&mut prog, &self.options, &mut sources)
+            .map_err(|e| resolve::render_error_map(&sources, &e))?;
+        macroexpand::expand(&mut prog).map_err(|e| render_macro(&sources, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
-            .map_err(|e| render_typeck("<repl>", &src, &e))?;
+            .map_err(|e| render_typeck(&sources, &e))?;
         self.defs = trial;
         Ok("; ok".into())
     }
@@ -245,12 +247,13 @@ impl Session {
         if let Some(TopLevel::Function(f)) = prog.items.last_mut() {
             f.name = repl_main.clone();
         }
-        resolve::prepare_repl(&mut prog, &self.options)
-            .map_err(|e| resolve::render_error("<repl>", &src, &e))?;
-        macroexpand::expand(&mut prog).map_err(|e| render_macro("<repl>", &src, &e))?;
+        let mut sources = SourceMap::with_entry("<repl>", &src);
+        resolve::prepare_repl_with_sources(&mut prog, &self.options, &mut sources)
+            .map_err(|e| resolve::render_error_map(&sources, &e))?;
+        macroexpand::expand(&mut prog).map_err(|e| render_macro(&sources, &e))?;
         let mut tyck = TypeCk::new();
         tyck.check_ex(&mut prog, false)
-            .map_err(|e| render_typeck("<repl>", &src, &e))?;
+            .map_err(|e| render_typeck(&sources, &e))?;
         Ok((prog, tyck, repl_main))
     }
 }
@@ -459,17 +462,23 @@ fn render_frontend(file: &str, src: &str, e: &FrontendError) -> String {
     }
 }
 
-fn render_typeck(file: &str, src: &str, e: &typeck::TypeError) -> String {
+fn render_typeck(map: &SourceMap, e: &typeck::TypeError) -> String {
     match e.span() {
-        Some(s) => render(file, src, Loc::from_span(s), &e.to_string()),
-        None => format!("error: {e}\n  --> {file}\n"),
+        Some(s) => render_in_map(map, Loc::from_span(s), &e.to_string()),
+        None => format!(
+            "error: {e}\n  --> {}\n",
+            map.entry_name().unwrap_or("<unknown>")
+        ),
     }
 }
 
-fn render_macro(file: &str, src: &str, e: &macroexpand::MacroError) -> String {
+fn render_macro(map: &SourceMap, e: &macroexpand::MacroError) -> String {
     match e.span() {
-        Some(s) => render(file, src, Loc::from_span(s), &e.to_string()),
-        None => format!("error: {e}\n  --> {file}\n"),
+        Some(s) => render_in_map(map, Loc::from_span(s), &e.to_string()),
+        None => format!(
+            "error: {e}\n  --> {}\n",
+            map.entry_name().unwrap_or("<unknown>")
+        ),
     }
 }
 

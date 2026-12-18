@@ -107,6 +107,99 @@ fn imported_parse_error_reports_module_file_line_col_and_caret() {
 }
 
 #[test]
+fn imported_type_error_reports_module_file_line_col_and_caret() {
+    let tmp = TempDir::new("type-error");
+    let entry = tmp.write(
+        "main.rsp",
+        "(import tymod)\n(defn main [] -> i32 (tymod/bad))\n",
+    );
+    tmp.write(
+        "tymod.rsp",
+        "(module tymod)\n(defn bad [] -> i32 (+ 1 true))\n",
+    );
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("tymod.rsp:2:"), "{stderr}");
+    assert!(stderr.contains("type mismatch"), "{stderr}");
+    assert!(
+        stderr.contains("(defn bad [] -> i32 (+ 1 true))"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().last().is_some_and(|l| l.contains('^')),
+        "missing caret: {stderr}"
+    );
+    assert!(!stderr.contains("main.rsp"), "{stderr}");
+}
+
+#[test]
+fn nested_import_type_error_points_to_leaf_module() {
+    let tmp = TempDir::new("nested-type-error");
+    let entry = tmp.write("main.rsp", "(import a)\n(defn main [] -> i32 (a/fa))\n");
+    tmp.write(
+        "a.rsp",
+        "(module a)\n(import b)\n(defn fa [] -> i32 (b/fb))\n",
+    );
+    tmp.write("b.rsp", "(module b)\n(defn fb [] -> i32 (+ 1 true))\n");
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("b.rsp:2:"), "{stderr}");
+    assert!(
+        stderr.contains("(defn fb [] -> i32 (+ 1 true))"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().last().is_some_and(|l| l.contains('^')),
+        "missing caret: {stderr}"
+    );
+    assert!(!stderr.contains("main.rsp"), "{stderr}");
+    assert!(!stderr.contains("a.rsp:"), "{stderr}");
+}
+
+#[test]
+fn imported_macro_error_points_to_module_call() {
+    let tmp = TempDir::new("macro-error");
+    let entry = tmp.write("main.rsp", "(import macmod)\n(defn main [] -> i32 0)\n");
+    tmp.write(
+        "macmod.rsp",
+        "(module macmod)\n(defmacro twice [x] (+ x x))\n(defn bad [] -> i32 (twice))\n",
+    );
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("macmod.rsp:3:"), "{stderr}");
+    assert!(stderr.contains("macro arity mismatch"), "{stderr}");
+    assert!(stderr.contains("(defn bad [] -> i32 (twice))"), "{stderr}");
+    assert!(
+        stderr.lines().last().is_some_and(|l| l.contains('^')),
+        "missing caret: {stderr}"
+    );
+    assert!(!stderr.contains("main.rsp"), "{stderr}");
+}
+
+#[test]
+fn entry_type_error_with_import_still_reports_entry_file() {
+    let tmp = TempDir::new("entry-type-error");
+    let entry = tmp.write(
+        "main.rsp",
+        "(import util)\n(defn main [] -> i32 (+ 1 true))\n",
+    );
+    tmp.write("util.rsp", "(module util)\n(defn ok [] -> i32 1)\n");
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("main.rsp:2:"), "{stderr}");
+    assert!(stderr.contains("type mismatch"), "{stderr}");
+    assert!(
+        stderr.contains("(defn main [] -> i32 (+ 1 true))"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("util.rsp"), "{stderr}");
+}
+
+#[test]
 fn imported_module_name_mismatch_points_to_imported_file() {
     let tmp = TempDir::new("name-mismatch");
     let entry = tmp.write("main.rsp", "(import wrongmod)\n(defn main [] -> i32 0)\n");
