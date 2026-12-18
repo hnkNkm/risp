@@ -1,0 +1,26 @@
+; Temporary borrows release at the end of their expression/call; let-bound Refs hold the borrow until scope end.
+;;! stdout: ok: borrow-temp-scope
+;;! exit: 0
+
+(struct Point [x: i32, y: i32])
+
+(defn touch [r: (Ref Point)] -> i32
+  (field r x))
+
+(defn main [] -> i32
+  (let [p: Point (Point 1 2)]
+    (do
+      ; A temporary borrow passed as a call argument ends after the call.
+      (touch (borrow p))
+      (set! p (Point 3 4))
+      ; A discarded temporary borrow ends with its expression.
+      (borrow p)
+      (let [q: Point p]
+        (do
+          ; A let-bound Ref keeps q borrowed only until this let scope ends.
+          (let [r: (Ref Point) (borrow q)]
+            (touch r))
+          (let [z: Point q]
+            (if (and (= (field z x) 3) (= (field z y) 4))
+              (do (println "ok: borrow-temp-scope") 0)
+              (do (println "FAIL: borrow-temp-scope") 1))))))))
