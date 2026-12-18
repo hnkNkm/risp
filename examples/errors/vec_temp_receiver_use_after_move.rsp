@@ -1,0 +1,9 @@
+; Non-place Vec receivers are owned temporaries; branch locals are moved.
+;;! error_at: 9:21
+;;! error_contains: use of moved value "v1"
+
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32), v2: (Vec i32) (vec i32)]
+    (do (vpush! v1 10) (vpush! v2 20)
+      (let [n: i32 (vlen (if true v1 v2))]
+        (do (vpush! v1 30) (+ n (vlen v1)))))))

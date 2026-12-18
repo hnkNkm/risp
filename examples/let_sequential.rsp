@@ -1,0 +1,21 @@
+; Sequential let bindings: initializers see outer/earlier bindings, not later ones.
+;;! stdout: ok: let-sequential
+;;! exit: 0
+
+(defn shadowed [] -> i32
+  (let [x: i32 1, x: i32 (+ x 1)]
+    x))
+
+(defn nested [] -> i32
+  (let [x: i32 1]
+    (let [x: i32 (+ x 10), y: i32 (+ x 1)]
+      (+ x y))))
+
+(defmacro calc [] (let [x: i32 2, y: i32 (+ x 3)] (+ x y)))
+
+(defn main [] -> i32
+  (if (and (= (shadowed) 2)
+           (and (= (nested) 23)
+                (= (calc) 7)))
+    (do (println "ok: let-sequential") 0)
+    (do (println "FAIL: let-sequential") 1)))

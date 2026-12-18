@@ -1,0 +1,10 @@
+; Field on an rvalue struct base consumes branch locals as owned temporaries.
+;;! error_at: 10:26
+;;! error_contains: use of moved value "p1"
+
+(struct H [x: i32, b: (Box i32)])
+
+(defn main [] -> i32
+  (let [p1: H (H 10 (box 20)), p2: H (H 30 (box 40))]
+    (let [v: i32 (field (if true p1 p2) x)]
+      (+ v (unbox (field p1 b))))))

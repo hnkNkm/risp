@@ -60,15 +60,16 @@ pub enum Operands {
     ArrayLen,
     /// `Box<T>` -> `T`.
     Unbox,
-    /// `Vec<T>` in `Ref` mode, `T` -> `unit`.
+    /// `Vec<T>` receiver (place: `Ref`, rvalue: `Move` owned temp), `T` -> `unit`.
     VecPush,
-    /// `Vec<T>` in `Ref` mode -> `T` (ownership transfer).
+    /// `Vec<T>` receiver (place: `Ref`, rvalue: `Move` owned temp) -> `T` (ownership transfer).
     VecPop,
-    /// `Vec<T>` in `Ref` mode, `i32` -> `T` (copy elements only; rejected for move elements).
+    /// `Vec<T>` receiver (place: `Ref`, rvalue: `Move` owned temp), `i32` -> `T`
+    /// (copy elements only; rejected for move elements).
     VecGet,
     /// Local `Var` `Vec<Named>` in `Ref` mode, `i32` -> `&Named`.
     VecGetRef,
-    /// `Vec<T>` in `Ref` mode -> `i32`.
+    /// `Vec<T>` receiver (place: `Ref`, rvalue: `Move` owned temp) -> `i32`.
     VecLen,
     /// Any non-unit/array/ref/weak operand -> `Rc<T>`.
     RcNew,

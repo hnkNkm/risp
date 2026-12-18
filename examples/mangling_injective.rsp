@@ -1,0 +1,29 @@
+; Injective mangling for generic names, trait impl targets, and module names.
+;;! stdout: ok: mangling
+;;! exit: 0
+
+(defn foo-bar [T] [x: T] -> T (+ x 1))
+(defn foo_bar [T] [x: T] -> T (+ x 2))
+
+(struct _Vec_i32_ [n: i32])
+
+(trait Get
+  (get [self] -> i32))
+
+(impl Get for (Vec i32)
+  (get [self] -> i32 (vlen self)))
+
+(impl Get for _Vec_i32_
+  (get [self] -> i32 (field self n)))
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)
+        s: _Vec_i32_ (_Vec_i32_ 5)]
+    (do
+      (vpush! v 9)
+      (let [sum: i32 (+ (foo-bar 10) (foo_bar 20))
+            vec-len: i32 (get v)
+            n: i32 (get s)]
+        (if (and (= sum 33) (and (= vec-len 1) (= n 5)))
+          (do (println "ok: mangling") 0)
+          (do (println "FAIL: mangling") 1))))))

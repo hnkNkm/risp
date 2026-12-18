@@ -1,0 +1,7 @@
+; vget guards the receiver root while evaluating the index.
+;;! error_at: 7:17
+;;! error_contains: cannot assign to "v" while it is borrowed
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget v (do (set! v (vec i32)) 0))))

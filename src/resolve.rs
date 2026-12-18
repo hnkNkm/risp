@@ -1016,12 +1016,13 @@ fn rewrite_expr<R: FnMut(&str) -> Option<String>>(
             rewrite_expr(else_branch, rename, locals, type_params);
         }
         ExprKind::Let { bindings, body } => {
+            // Bindings are sequential in typeck/codegen/macroexpand: each
+            // initializer sees outer locals plus earlier bindings in this
+            // `let`, and its own name only enters scope afterwards.
+            let mut inner = locals.clone();
             for b in bindings.iter_mut() {
                 rewrite_type_with_params(&mut b.ty, rename, type_params);
-                rewrite_expr(&mut b.value, rename, locals, type_params);
-            }
-            let mut inner = locals.clone();
-            for b in bindings.iter() {
+                rewrite_expr(&mut b.value, rename, &mut inner, type_params);
                 inner.insert(b.name.clone());
             }
             rewrite_expr(body, rename, &mut inner, type_params);
@@ -2121,6 +2122,84 @@ mod tests {
             function_expr_names(&prog, "uses-fn").0,
             vec!["param-shadow", "lib/foo", "let-shadow", "free-call"]
         );
+    }
+
+    #[test]
+    fn sequential_let_bindings_are_scope_aware_for_aliases_and_globals() {
+        let tmp = TempDir::new("sequential-let");
+        tmp.write(
+            "lib.rsp",
+            r#"
+            (module lib)
+            (def bar: i32 100)
+            (defn shadow [] -> i32
+              (let [bar: i32 1, y: i32 bar] (+ y bar)))
+            (defn use-global [] -> i32
+              (let [y: i32 bar] y))
+            "#,
+        );
+        let entry = tmp.write(
+            "main.rsp",
+            r#"
+            (reexport lib/bar as bar)
+            (reexport lib/shadow as shadow)
+            (reexport lib/use-global as use-global)
+            (defmacro mac [] (let [bar: i32 1, y: i32 bar] (+ y bar)))
+            (defn shadowed [] -> i32
+              (let [bar: i32 1, y: i32 bar]
+                (+ y bar)))
+            (defn repeated [] -> i32
+              (let [bar: i32 1, bar: i32 (+ bar 1)] bar))
+            (defn nested [] -> i32
+              (let [bar: i32 1]
+                (let [bar: i32 (+ bar 1), y: i32 bar]
+                  (+ y bar))))
+            (defn global-use [] -> i32
+              (let [y: i32 bar]
+                (+ y (shadow))))
+            "#,
+        );
+
+        let prog = resolve_src(&entry).unwrap();
+        // Imported module global shadowed by an earlier binding in the same let.
+        assert_eq!(
+            expr_names(&find_function(&prog, "lib/shadow").body).1,
+            vec!["bar", "y", "bar"]
+        );
+        // A let initializer before its own binding still sees the imported global.
+        assert_eq!(
+            expr_names(&find_function(&prog, "lib/use-global").body).1,
+            vec!["lib/bar", "y"]
+        );
+        // Re-export alias shadowed by an earlier binding.
+        assert_eq!(
+            expr_names(&find_function(&prog, "shadowed").body).1,
+            vec!["bar", "y", "bar"]
+        );
+        // Repeated same-name bindings: the second initializer sees the first.
+        assert_eq!(
+            expr_names(&find_function(&prog, "repeated").body).1,
+            vec!["bar", "bar"]
+        );
+        // Nested lets: inner initializer sees outer binding, then shadows it.
+        assert_eq!(
+            expr_names(&find_function(&prog, "nested").body).1,
+            vec!["bar", "bar", "y", "bar"]
+        );
+        // Alias still rewrites outside shadowing and in callee position.
+        let (callees, vars) = expr_names(&find_function(&prog, "global-use").body);
+        assert_eq!(callees, vec!["+", "lib/shadow"]);
+        assert_eq!(vars, vec!["lib/bar", "y"]);
+        // Macro templates follow the same sequential let scope rules.
+        let defmacro = prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::DefMacro(m) if m.name == "mac" => Some(m),
+                _ => None,
+            })
+            .expect("mac");
+        assert_eq!(expr_names(&defmacro.template).1, vec!["bar", "y", "bar"]);
     }
 
     #[test]

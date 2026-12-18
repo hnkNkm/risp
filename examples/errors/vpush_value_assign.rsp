@@ -1,0 +1,9 @@
+; vpush! guards the receiver root while evaluating its value argument.
+;;! error_at: 8:21
+;;! error_contains: cannot assign to "v" while it is borrowed
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v (do (set! v (vec i32)) 5))
+      0)))
