@@ -356,7 +356,7 @@ risp> :quit
 
 ## エラー表示
 
-字句・構文・型・マクロエラーは、ソースの行・列とキャレットで表示される。行・列は UTF-8 の文字数基準で、複数行スパンのキャレットは先頭行の末尾までに収まる。EOF エラーは最終行の末尾位置に表示される。診断は `SourceMap` の仮想グローバルオフセットを用い、import したモジュール内の parse/resolve/typeck/macro エラーもその実ファイルパス・行・キャレットで表示される（エントリファイルは offset 0 のまま）:
+字句・構文・型・マクロエラーは、ソースの行・列とキャレットで表示される。行・列は UTF-8 の文字数基準で、複数行スパンのキャレットは先頭行の末尾までに収まる。EOF エラーは最終行の末尾位置に表示される。診断は `SourceMap` の仮想グローバルオフセットを用い、import したモジュール内の parse/resolve/typeck/macro エラーもその実ファイルパス・行・キャレットで表示される（エントリファイルは offset 0 のまま）。import 循環（自己 import・reexport 自己循環を含む）も、原因となった `(import …)` / `(reexport …)` 宣言位置のファイル・行・列・キャレットで表示される:
 
 ```
 error: undefined variable "missing"
@@ -369,7 +369,7 @@ error: undefined variable "missing"
 ## テスト
 
 ```sh
-cargo test                           # unit 183 + 統合 61 テスト
+cargo test                           # unit 184 + 統合 63 テスト
 cargo test --test examples           # e2e のみ（examples/*.rsp をビルド・実行・出力検証）
 cargo test --test repl               # piped REPL（worker 隔離・再定義・SourceMap 含む）
 cargo test --test modules            # モジュール解決・検索パス・再エクスポート・import 先診断
@@ -393,7 +393,7 @@ e2e テストは各 `examples/*.rsp` 先頭の `;;!` ヘッダで期待値を宣
 ;;! error_contains: undefined variable
 ```
 
-`tests/determinism.rs` は `risp emit-llvm` を複数回実行し、LLVM IR がバイト一致することを確認する。`tests/modules.rs` と `tests/repl.rs` は import 先の typeck/macro エラーが実モジュールパスを指すこと、`tests/runtime_checks.rs` は `risp run` が一時成果物を残さないこと・終了コード伝播・シグナル診断を検証する。
+`tests/determinism.rs` は `risp emit-llvm` を複数回実行し、LLVM IR がバイト一致することを確認する。`tests/modules.rs` は import 先の typeck/macro エラーと import 循環・自己 import の位置（ファイル・行・列・キャレット）を、`tests/repl.rs` は import 先エラーを実モジュールパスが指すことを検証する。`tests/runtime_checks.rs` は `risp run` が一時成果物を残さないこと・終了コード伝播・シグナル診断を検証する。
 
 ## 実装方針
 

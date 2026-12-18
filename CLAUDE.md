@@ -12,7 +12,7 @@ LLVM 18 が必須。Nix flake 同梱: `nix develop`（または `direnv allow`�
 
 ```sh
 cargo build
-cargo test                        # unit 183 + 統合 61 テスト
+cargo test                        # unit 184 + 統合 63 テスト
 cargo test --test examples        # e2e のみ（examples/*.rsp をビルド・実行・検証）
 cargo test --test repl            # piped REPL 統合テスト（worker/再定義/SourceMap 含む）
 cargo test --test modules         # モジュール診断・検索パス・再エクスポート
@@ -50,13 +50,13 @@ CLI の出力先: `build` は既定で cwd の `<input-stem>`（`-o` で上書�
 | Parser | `src/parser.rs` | 手書き再帰下降。トップレベルは `parse_toplevel`、特殊形式は `parse_expr` で分岐。式/型のネストは最大 64（`nesting is too deep`）。enum 省略形の余剰ペイロードは `EnumExtraPayload` で明示 `Variant: Type` を案内。`set-field!` は特殊形式（field は bare ident リテラル） |
 | AST | `src/ast.rs` | `Type` / `ExprKind` / `TopLevel`。関数呼び出し・builtin・struct/enum 構築はすべて `Call` に集約（`set-field!` は `SetField`）。`Expr.ty` に型検査結果が入る |
 | Builtins | `src/builtins.rs` | 組み込み呼び出し形式の単一情報源（`Arity` / `Operands` / `Lowering`）。typeck / codegen / macroexpand が共有。`SPECIAL_FORMS` もここで定義（`set-field!` 含む） |
-| Resolve | `src/resolve.rs` | `(import name)` は importer ディレクトリ → エントリディレクトリ → `-I/--include` 指定順 → `RISP_PATH` 指定順で `name.rsp` を検索し最初のヒットを読み込み、`name/` 接頭辞でマージ。`name` は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントのみ、循環・同名衝突は正規化パスで判定。import 先のソースを `SourceMap` に登録し、マージした全 AST span を仮想オフセットへ shift（parse/resolve/typeck/macro エラーが実ファイル位置になる）。resolve 時のエラーは `InModule`/`Frontend` で元ファイル/ソースを保持。`(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)` は exports（自モジュールのトップレベルグローバル + 再エクスポート alias）から resolve 時エイリアスを張り、参照・型・trait bound・impl の trait/for 型・match variant・マクロテンプレートを scope-aware に書き換える（`let` は逐次スコープで、初期化式中の同名は書き換えない）。module 単位の別名 `(reexport mod as alias)` は明示的に未対応 |
+| Resolve | `src/resolve.rs` | `(import name)` は importer ディレクトリ → エントリディレクトリ → `-I/--include` 指定順 → `RISP_PATH` 指定順で `name.rsp` を検索し最初のヒットを読み込み、`name/` 接頭辞でマージ。`name` は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントのみ、循環・同名衝突は正規化パスで判定。import 先のソースを `SourceMap` に登録し、マージした全 AST span を仮想オフセットへ shift（parse/resolve/typeck/macro エラーが実ファイル位置になる）。resolve 時のエラーは `InModule`/`Frontend` で元ファイル/ソースを保持し、循環エラー（`ResolveError::Cycle`、自己 import・reexport 自己循環を含む）も宣言 span を持ちファイル・行・列・キャレットで表示される。`(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)` は exports（自モジュールのトップレベルグローバル + 再エクスポート alias）から resolve 時エイリアスを張り、参照・型・trait bound・impl の trait/for 型・match variant・マクロテンプレートを scope-aware に書き換える（`let` は逐次スコープで、初期化式中の同名は書き換えない）。module 単位の別名 `(reexport mod as alias)` は明示的に未対応 |
 | SourceMap | `src/sourcemap.rs` | エントリ + import モジュールの仮想グローバルバイトオフセット。ファイル間は 1 バイトのギャップで EOF span の衝突を防ぐ。`add` / `add_at` / `reserve_to` / `locate` / `entry_name` |
 | MacroExpand | `src/macroexpand.rs` | 型検査前に展開。引数を先に展開し、テンプレート導入の `let`/`match` 束縛を gensym で衛生化（自由識別子は呼び出し側解決）。重複引数・名前衝突・arity・`set!` 対象・展開深さを検証 |
 | TypeCk | `src/typeck.rs` | 型検査 + 比較/整数 overflow/浮動小数規則 + 所有権/借用検査 + 予約名/unit値位置/配列配置/重複引数/前方参照/main シグネチャ/単相化上限の検証。配列の定数リテラル OOB は `ArrayIndexOutOfBounds`、動的 index は codegen で実行時境界検査。`rc-deref`/`set-field!`/Vec レシーバ・ルート借用ガードを検証。`mangle_mono`/`mangle_method` は長さ付き単射エンコード。builtin の分岐は `check_call` |
 | Codegen | `src/codegen.rs` | 最大のファイル。IR 生成 + drop/retain + TCO + ループ結果 drop / break 巻き戻し。integer `+/-/*` は LLVM の wrap、`/`/`mod` はゼロ・`INT_MIN / -1` ガード、float は IEEE/frem。`aget`/`aset!` の動的 index 境界検査、`rc-deref` の null チェック、`set-field!` の旧値 drop + 新値 store。HashMap 走査に依存する IR 生成順（drop 関数本体など）はソートして決定的にする |
 | ランタイム | `runtime/risp_rt.{c,h}` | `risp_str_*` / `risp_rc_*` / `risp_vec_*`（型消去 Vec） / `risp_box_*` / `risp_i32_to_str`・`risp_i64_to_str`・`risp_f32_to_str`・`risp_f64_to_str` / 配列境界・算術失敗・飽和キャスト / null Rc 失敗。abort 前に `fflush(NULL)`。build.rs が cc でビルドしリンク |
-| 診断 | `src/diagnostic.rs` | UTF-8 文字数ベースの行・列・キャレット表示（複数行スパンは先頭行末尾で clamp、EOF は最終行末尾）。`SourceMap` 用の `render_in_map` が仮想オフセットから実ファイル/行/キャレットを復元 |
+| 診断 | `src/diagnostic.rs` | UTF-8 文字数ベースの行・列・キャレット表示（複数行スパンは先頭行末尾で clamp、EOF は最終行末尾）。`SourceMap` 用の `render_in_map` が仮想オフセットから実ファイル/行/キャレットを復元。import 先エラーと循環エラー（`ResolveError::Cycle`）もファイル・行・列・キャレットで表示 |
 | REPL | `src/repl.rs` | 定義蓄積（`import` / `reexport` / `module` 含む）・コマンド（`:help`/`:h`、`:quit`/`:q`/`:exit`、`:clear`、`:defs`）・文字列/コメントを無視する `()`/`[]` デリミタスタック複数行処理・トークン境界の定義判定。各式は worker サブプロセス（`RISP_REPL_WORKER=1`、`RISP_REPL_WORKER_FN=<fn>`、stdin にラップ済みソース）で JIT 実行し、クラッシュ/シグナルを親セッションから隔離。親は stdout を flush、worker は JIT 呼び出し後と runtime abort 前に `fflush(NULL)`。シグナルは `error: evaluation aborted (signal N: SIGxxx)` として継続。再定義はキー単位の last-wins で、試行が失敗すれば旧定義を保持（トランザクション）。非表示ラッパーで検証後、表示可能なら `println` ラッパー、不可なら非表示ラッパーで副作用実行。REPL 診断は入力/定義セグメントの `SourceMap` でユーザー入力位置を指し、`repl-main` を漏らさない。import 先エラーはモジュール実パスで表示 |
 
 ### メモリ管理（typeck と codegen をまたぐ）
@@ -95,9 +95,9 @@ e2e は `examples/*.rsp`（正常系、1機能1ファイル）と `examples/erro
 
 `tests/examples.rs` がこれらを走らせる。`;;! stdout:` を宣言した例は行数・順序も含めて完全一致、`exit:` / `error_at:` の不正ヘッダは失敗になる。一時ディレクトリはテストごとに一意で終了時に削除する。
 
-インライン unit test は現在 **183** 個: `builtins.rs` 4、`codegen.rs` 3、`diagnostic.rs` 6、`lexer.rs` 15、`macroexpand.rs` 15、`parser.rs` 18、`repl.rs` 14、`resolve.rs` 31、`sourcemap.rs` 6、`typeck.rs` 71（`ast.rs`/`main.rs` は 0）。統合テストは `tests/examples.rs` 6（e2e 2 + ヘッダ検証 4）、`tests/repl.rs` 23、`tests/modules.rs` 16、`tests/runtime_checks.rs` 14、`tests/determinism.rs` 2（合計 61）。`cargo test` で全 244 テストが通ることを確認済み。
+インライン unit test は現在 **184** 個: `builtins.rs` 4、`codegen.rs` 3、`diagnostic.rs` 6、`lexer.rs` 15、`macroexpand.rs` 15、`parser.rs` 18、`repl.rs` 14、`resolve.rs` 32、`sourcemap.rs` 6、`typeck.rs` 71（`ast.rs`/`main.rs` は 0）。統合テストは `tests/examples.rs` 6（e2e 2 + ヘッダ検証 4）、`tests/repl.rs` 23、`tests/modules.rs` 18、`tests/runtime_checks.rs` 14、`tests/determinism.rs` 2（合計 63 ・総計 247）。`cargo test` で全 247 テストが通ることを確認済み。
 
-統合テストの範囲: `tests/examples.rs`（e2e）、`tests/repl.rs`（piped REPL、コメント/デリミタ、EOF、worker クラッシュ隔離と flush、last-wins 再定義/ロールバック、trailing comment、`(defnx)` 境界、import/reexport、`to-str`/`rc-deref`/`vpop!` JIT マッピング、SourceMap 診断）、`tests/modules.rs`（import 先 parse/type/macro 診断の実ファイル位置、ネスト import、検索パス/優先順位、run オプション伝播、reexport ファサード/診断、逐次 let 書き換え、mangle 衝突回避）、`tests/runtime_checks.rs`（配列/ベクタ境界、除算/オーバーフロー、null `rc-deref`、正常系、`risp run` の一時出力削除/終了コード伝播/シグナル報告/コンパイル失敗時の成果物なし）、`tests/determinism.rs`（`risp emit-llvm` のバイト一致）。codegen の HashMap 走査順が IR に出る箇所はソートなどの決定的順序を保つ。
+統合テストの範囲: `tests/examples.rs`（e2e）、`tests/repl.rs`（piped REPL、コメント/デリミタ、EOF、worker クラッシュ隔離と flush、last-wins 再定義/ロールバック、trailing comment、`(defnx)` 境界、import/reexport、`to-str`/`rc-deref`/`vpop!` JIT マッピング、SourceMap 診断）、`tests/modules.rs`（import 先 parse/type/macro 診断の実ファイル位置、import 循環・自己 import・reexport 自己循環の file/line/col/caret、ネスト import、検索パス/優先順位、run オプション伝播、reexport ファサード/診断、逐次 let 書き換え、mangle 衝突回避）、`tests/runtime_checks.rs`（配列/ベクタ境界、除算/オーバーフロー、null `rc-deref`、正常系、`risp run` の一時出力削除/終了コード伝播/シグナル報告/コンパイル失敗時の成果物なし）、`tests/determinism.rs`（`risp emit-llvm` のバイト一致）。codegen の HashMap 走査順が IR に出る箇所はソートなどの決定的順序を保つ。
 
 ## Git / PR 規約
 
