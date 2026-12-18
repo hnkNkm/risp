@@ -12,7 +12,7 @@ use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType};
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 /// Whether loading a local consumes it (move) or only observes it (place).
@@ -71,6 +71,9 @@ pub struct Codegen<'ctx> {
     param_names: Vec<String>,
     /// Name of the function currently being emitted (for self-TCO).
     current_fn: Option<String>,
+    /// Whether the current function's parameters/return recursively contain `Ref`.
+    /// Self-TCO is disabled for such functions to avoid dangling borrow pointers.
+    current_fn_has_ref: bool,
     /// Loop header for self-tail-call optimization.
     loop_header: Option<BasicBlock<'ctx>>,
     /// Exit targets for nested `while` / `loop` (`break` targets).
@@ -101,6 +104,7 @@ impl<'ctx> Codegen<'ctx> {
             param_locals: HashMap::new(),
             param_names: Vec::new(),
             current_fn: None,
+            current_fn_has_ref: false,
             loop_header: None,
             loop_exits: Vec::new(),
             str_count: 0,
@@ -445,11 +449,54 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Whether `ty` contains a `Ref` anywhere, following struct/enum fields.
+    fn type_contains_ref(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Ref(_) => true,
+            Type::Array { elem, .. }
+            | Type::Box(elem)
+            | Type::Vec { elem }
+            | Type::Rc(elem)
+            | Type::Weak(elem) => self.type_contains_ref(elem, visiting),
+            Type::Named(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let found = if let Some(sdef) = self.structs.get(name) {
+                    sdef.fields
+                        .iter()
+                        .any(|field| self.type_contains_ref(&field.ty, visiting))
+                } else if let Some(edef) = self.enums.get(name) {
+                    edef.variants.iter().any(|variant| {
+                        variant
+                            .payload
+                            .as_ref()
+                            .is_some_and(|pty| self.type_contains_ref(pty, visiting))
+                    })
+                } else {
+                    false
+                };
+                visiting.remove(name);
+                found
+            }
+            _ => false,
+        }
+    }
+
+    fn signature_contains_ref(&self, params: &[Param], ret: &Type) -> bool {
+        let mut visiting = HashSet::new();
+        params
+            .iter()
+            .any(|p| self.type_contains_ref(&p.ty, &mut visiting))
+            || self.type_contains_ref(ret, &mut visiting)
+    }
+
     fn emit_function(&mut self, f: &Function) -> Result<(), CodegenError> {
         let fv = self.fns[&f.name];
         let entry = self.context.append_basic_block(fv, "entry");
         let loop_bb = self.context.append_basic_block(fv, "loop");
         self.builder.position_at_end(entry);
+        self.current_fn_has_ref = self.signature_contains_ref(&f.params, &f.ret);
 
         // allocate parameters as locals
         self.locals.clear();
@@ -485,6 +532,7 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_tail(&f.body, &f.ret)?;
 
         self.current_fn = None;
+        self.current_fn_has_ref = false;
         self.loop_header = None;
         self.param_locals.clear();
         self.param_names.clear();
@@ -567,7 +615,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_tail(&exprs[last], ret_ty)
             }
             ExprKind::Call { callee, args }
-                if self.current_fn.as_deref() == Some(callee.as_str()) =>
+                if self.current_fn.as_deref() == Some(callee.as_str())
+                    && !self.current_fn_has_ref =>
             {
                 self.emit_self_tco(args)
             }
@@ -1582,7 +1631,9 @@ impl<'ctx> Codegen<'ctx> {
             }
             ExprKind::BoxOf { expr } => Ok(Some(self.emit_box_of(expr)?)),
             ExprKind::VecNew { elem_ty } => Ok(Some(self.emit_vec_new(elem_ty)?)),
-            ExprKind::Field { base, field } => Ok(Some(self.emit_field(base, field)?)),
+            ExprKind::Field { base, field } => {
+                Ok(Some(self.emit_field(base, field, mode)?))
+            }
             ExprKind::Match { scrutinee, arms } => self.emit_match(scrutinee, arms, &ty),
             ExprKind::Call { callee, args } => self.emit_call(callee, args, &ty),
         }
@@ -1603,16 +1654,76 @@ impl<'ctx> Codegen<'ctx> {
             .ok_or_else(|| CodegenError::Internal("vec_new".into()))
     }
 
-    /// Emit a place load for `e` when it is a local Var; otherwise a consuming temp.
-    /// Returns `(value, owned_temp)` — caller must drop when `owned_temp`.
+    /// Return a pointer to the storage of a place expression (local `Var` or
+    /// `Field` projection rooted at a local or `Ref`) without moving, zeroing,
+    /// or dropping it. Returns `None` for rvalues/temporaries.
+    fn emit_place_ptr(
+        &mut self,
+        e: &Expr,
+    ) -> Result<Option<PointerValue<'ctx>>, CodegenError> {
+        match &e.kind {
+            ExprKind::Var(name) => Ok(self.locals.get(name).map(|slot| slot.ptr)),
+            ExprKind::Field { base, field } => self.emit_field_ptr(base, field),
+            _ => Ok(None),
+        }
+    }
+
+    /// Pointer to a struct field place. Returns `None` when the base is an
+    /// owned rvalue (which must be materialized and dropped as a temporary).
+    fn emit_field_ptr(
+        &mut self,
+        base: &Expr,
+        field: &str,
+    ) -> Result<Option<PointerValue<'ctx>>, CodegenError> {
+        let raw_base_ty = Self::expr_ty(base)?.clone();
+        let (base_ty, via_ref) = match &raw_base_ty {
+            Type::Ref(inner) => (inner.as_ref().clone(), true),
+            other => (other.clone(), false),
+        };
+        let Type::Named(n) = &base_ty else {
+            return Err(CodegenError::Internal("field on non-struct".into()));
+        };
+        let sdef = self
+            .structs
+            .get(n)
+            .ok_or_else(|| CodegenError::Internal(format!("no struct {n}")))?
+            .clone();
+        let idx = sdef
+            .fields
+            .iter()
+            .position(|f| f.name == field)
+            .ok_or_else(|| CodegenError::Internal(format!("no field {field}")))?;
+        let base_ptr = if via_ref {
+            self.emit_expr_mode(base, ValueUse::Place)?
+                .ok_or_else(|| CodegenError::Internal("field ref base".into()))?
+                .into_pointer_value()
+        } else {
+            match self.emit_place_ptr(base)? {
+                Some(ptr) => ptr,
+                None => return Ok(None),
+            }
+        };
+        let st = self.llvm_struct_ty(n);
+        let field_ptr = self
+            .builder
+            .build_struct_gep(st, base_ptr, idx as u32, field)
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        Ok(Some(field_ptr))
+    }
+
+    /// Emit a place load for `e` when it is a local/field place; otherwise a
+    /// consuming temp. Returns `(value, owned_temp)` — caller must drop when
+    /// `owned_temp`.
     fn emit_place_arg(
         &mut self,
         e: &Expr,
     ) -> Result<(BasicValueEnum<'ctx>, bool), CodegenError> {
-        if matches!(e.kind, ExprKind::Var(_)) {
-            let v = self
-                .emit_expr_mode(e, ValueUse::Place)?
-                .ok_or_else(|| CodegenError::Internal("place arg".into()))?;
+        if let Some(ptr) = self.emit_place_ptr(e)? {
+            let ty = Self::expr_ty(e)?.clone();
+            if matches!(ty, Type::Array { .. }) {
+                return Ok((ptr.into(), false));
+            }
+            let v = self.load_owned(ptr, &ty, ValueUse::Place)?;
             Ok((v, false))
         } else {
             let v = self
@@ -1853,13 +1964,18 @@ impl<'ctx> Codegen<'ctx> {
         Ok(Some(slot.ptr.into()))
     }
 
-    fn emit_field(&mut self, base: &Expr, field: &str) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+    fn emit_field(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        mode: ValueUse,
+    ) -> Result<BasicValueEnum<'ctx>, CodegenError> {
         let raw_base_ty = Self::expr_ty(base)?.clone();
-        let (base_ty, via_ref) = match &raw_base_ty {
-            Type::Ref(inner) => (inner.as_ref().clone(), true),
-            other => (other.clone(), false),
+        let base_ty = match &raw_base_ty {
+            Type::Ref(inner) => inner.as_ref().clone(),
+            other => other.clone(),
         };
-        let Type::Named(ref n) = base_ty else {
+        let Type::Named(n) = &base_ty else {
             return Err(CodegenError::Internal("field on non-struct".into()));
         };
         let sdef = self
@@ -1874,47 +1990,14 @@ impl<'ctx> Codegen<'ctx> {
             .ok_or_else(|| CodegenError::Internal(format!("no field {field}")))?;
         let field_ty = sdef.fields[idx].ty.clone();
 
-        // Local / Ref place: GEP so we do not take the whole struct.
-        let place_ptr = if via_ref {
-            Some(
-                self.emit_expr_mode(base, ValueUse::Place)?
-                    .ok_or_else(|| CodegenError::Internal("field ref base".into()))?
-                    .into_pointer_value(),
-            )
-        } else if let ExprKind::Var(name) = &base.kind {
-            Some(
-                self.locals
-                    .get(name)
-                    .map(|slot| slot.ptr)
-                    .ok_or_else(|| CodegenError::Internal(format!("field unresolved {name}")))?,
-            )
-        } else {
-            None
-        };
-
-        if let Some(base_ptr) = place_ptr {
-            let st = self.llvm_struct_ty(n);
-            let field_ptr = self
-                .builder
-                .build_struct_gep(st, base_ptr, idx as u32, field)
-                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-            let ft = self.llvm_basic(&field_ty);
-            let extracted = self
-                .builder
-                .build_load(ft, field_ptr, field)
-                .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-            if is_move_type(&field_ty) && self.needs_drop(&field_ty) {
-                self.builder
-                    .build_store(field_ptr, self.zero_owned(&field_ty))
-                    .map_err(|e| CodegenError::Llvm(e.to_string()))?;
-                return Ok(extracted);
-            }
-            if self.needs_drop(&field_ty) {
-                return self.emit_retain(extracted, &field_ty);
-            }
-            return Ok(extracted);
+        // Local / Ref / field-chain place: load according to outer use mode.
+        // `Place` does not zero or retain; `Move` takes move-types (zeroing the
+        // field slot) and retains refcounted copy-types.
+        if let Some(field_ptr) = self.emit_field_ptr(base, field)? {
+            return self.load_owned(field_ptr, &field_ty, mode);
         }
 
+        // Owned rvalue base: extract from the temporary and drop the rest.
         let base_v = self
             .emit_expr(base)?
             .ok_or_else(|| CodegenError::Internal("field base".into()))?;
@@ -3176,5 +3259,101 @@ fn llvm_array_type<'ctx>(
         Type::F64 => ctx.f64_type().array_type(len),
         Type::Bool => ctx.bool_type().array_type(len),
         other => panic!("unsupported array element type {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+    use crate::typeck::TypeCk;
+
+    fn compile_ir(src: &str) -> String {
+        let mut prog = parser::parse(src).expect("parse");
+        let mut tyck = TypeCk::new();
+        tyck.check(&mut prog).expect("typeck");
+        let context = Context::create();
+        let mut cg = Codegen::new(&context, "test");
+        cg.compile_program(&prog, &tyck).expect("codegen");
+        cg.module.verify().expect("verify IR");
+        cg.module.print_to_string().to_string()
+    }
+
+    #[test]
+    fn ref_functions_disable_self_tco() {
+        let ir = compile_ir(
+            r#"
+(struct Holder [x: i32])
+
+(defn probe [r: (Ref Holder), depth: i32] -> i32
+  (if (<= depth 0)
+    (field r x)
+    (probe r (- depth 1))))
+
+(defn plain [n: i32] -> i32
+  (if (<= n 0)
+    0
+    (plain (- n 1))))
+
+(defn main [] -> i32
+  (let [h: Holder (Holder 7)]
+    (+ (probe (borrow h) 3) (plain 3))))
+"#,
+        );
+        let probe_start = ir.find("define i32 @probe(").expect("probe definition");
+        let plain_start = ir.find("define i32 @plain(").expect("plain definition");
+        let main_start = ir.find("define i32 @main(").expect("main definition");
+        let probe_body = &ir[probe_start..plain_start];
+        let plain_body = &ir[plain_start..main_start];
+        assert!(
+            probe_body.contains("call i32 @probe("),
+            "Ref function must emit a normal self call:\n{ir}"
+        );
+        assert!(
+            !plain_body.contains("call i32 @plain("),
+            "non-Ref function should keep self-TCO:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn signature_contains_ref_is_recursive() {
+        let context = Context::create();
+        let mut cg = Codegen::new(&context, "test");
+        let param = |ty| Param {
+            name: "p".into(),
+            ty,
+            span: Span::dummy(),
+        };
+        let ref_i32 = Type::Ref(Box::new(Type::I32));
+        assert!(cg.signature_contains_ref(&[param(ref_i32.clone())], &Type::I32));
+        assert!(cg.signature_contains_ref(
+            &[param(Type::Box(Box::new(ref_i32.clone())))],
+            &Type::I32
+        ));
+        assert!(cg.signature_contains_ref(
+            &[],
+            &Type::Rc(Box::new(ref_i32.clone()))
+        ));
+        assert!(cg.signature_contains_ref(
+            &[],
+            &Type::Array {
+                elem: Box::new(ref_i32.clone()),
+                len: 2
+            }
+        ));
+        cg.structs.insert(
+            "Wrap".into(),
+            StructDef {
+                name: "Wrap".into(),
+                fields: vec![FieldDef {
+                    name: "r".into(),
+                    ty: Type::Weak(Box::new(ref_i32)),
+                    span: Span::dummy(),
+                }],
+                span: Span::dummy(),
+            },
+        );
+        assert!(cg.signature_contains_ref(&[], &Type::Named("Wrap".into())));
+        assert!(!cg.signature_contains_ref(&[param(Type::I32)], &Type::I32));
     }
 }
