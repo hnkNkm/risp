@@ -4,6 +4,7 @@
 //! diagnostic with file:line:col and a caret pointing at the offending span.
 
 use crate::ast::Span;
+use crate::sourcemap::SourceMap;
 
 /// A lightweight "where did this go wrong" pointer. Errors throughout the
 /// compiler convert into this to be rendered uniformly.
@@ -121,6 +122,18 @@ pub fn render(file: &str, src: &str, loc: Loc, message: &str) -> String {
     )
 }
 
+/// Render a diagnostic whose location uses virtual global offsets from
+/// `map`. The span start selects the source file; the span width is remapped
+/// locally and clamped to that file's end.
+pub fn render_in_map(map: &SourceMap, loc: Loc, message: &str) -> String {
+    let Some((file, src, start)) = map.locate(loc.start) else {
+        return format!("error: {message}\n  --> <unknown>\n");
+    };
+    let width = loc.end.saturating_sub(loc.start);
+    let end = start.saturating_add(width).min(src.len());
+    render(file, src, Loc { start, end }, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +216,25 @@ mod tests {
         );
         assert!(out.contains("x:1:4"), "{out}");
         assert_eq!(caret_part(&out), "   ^", "{out}");
+    }
+
+    #[test]
+    fn render_in_map_uses_imported_file_and_clamps_span_end() {
+        let mut map = SourceMap::with_entry("main.rsp", "(import m)\n");
+        let mod_src = "(defn bad [] -> i32\n  (+ 1 true))\n";
+        let base = map.add("m.rsp", mod_src);
+        let off = mod_src.find("true").unwrap();
+        let out = render_in_map(
+            &map,
+            Loc {
+                start: base + off,
+                end: base + off + 999,
+            },
+            "type mismatch",
+        );
+        assert!(out.contains("m.rsp:2:8"), "{out}");
+        assert!(out.contains("  (+ 1 true))"), "{out}");
+        assert!(out.contains('^'), "{out}");
+        assert!(!out.contains("main.rsp"), "{out}");
     }
 }

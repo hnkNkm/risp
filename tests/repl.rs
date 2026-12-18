@@ -369,6 +369,56 @@ fn repl_import_from_risp_path() {
 }
 
 #[test]
+fn repl_import_type_error_points_to_module() {
+    let tmp = TempDir::new("repl-import-type-error");
+    tmp.write(
+        "lib/tymod.rsp",
+        "(module tymod)\n(defn bad [] -> i32 (+ 1 true))\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(&[lib.as_path()], None, "(import tymod)\n:quit\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("tymod.rsp:2:"), "{stderr}");
+    assert!(stderr.contains("type mismatch"), "{stderr}");
+    assert!(
+        stderr.contains("(defn bad [] -> i32 (+ 1 true))"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|l| l.contains('^')),
+        "missing caret: {stderr}"
+    );
+    assert!(!stderr.contains("<repl>"), "{stderr}");
+    assert!(out.status.success(), "stderr={stderr}");
+}
+
+#[test]
+fn repl_import_macro_error_points_to_module() {
+    let tmp = TempDir::new("repl-import-macro-error");
+    tmp.write(
+        "lib/macmod.rsp",
+        "(module macmod)\n(defmacro twice [x] (+ x x))\n(defn bad [] -> i32 (twice))\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(&[lib.as_path()], None, "(import macmod)\n:quit\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("macmod.rsp:3:"), "{stderr}");
+    assert!(stderr.contains("macro arity mismatch"), "{stderr}");
+    assert!(stderr.contains("(defn bad [] -> i32 (twice))"), "{stderr}");
+    assert!(!stderr.contains("<repl>"), "{stderr}");
+    assert!(out.status.success(), "stderr={stderr}");
+}
+
+#[test]
+fn repl_entry_type_error_still_reports_repl() {
+    let out = run_repl(&[], None, "(+ 1 true)\n:quit\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("<repl>:1:"), "{stderr}");
+    assert!(stderr.contains("type mismatch"), "{stderr}");
+    assert!(out.status.success(), "stderr={stderr}");
+}
+
+#[test]
 fn repl_reexport_makes_bare_aliases_usable() {
     let tmp = TempDir::new("repl-reexport");
     tmp.write(

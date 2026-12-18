@@ -16,6 +16,7 @@
 use crate::ast::*;
 use crate::builtins;
 use crate::parser::{self, FrontendError};
+use crate::sourcemap::SourceMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -147,6 +148,30 @@ pub fn render_error(entry_file: &str, entry_src: &str, e: &ResolveError) -> Stri
     }
 }
 
+/// Render a resolve error using a `SourceMap` for outer/entry spans. Errors
+/// carrying their own imported-module origin (`InModule`/`Frontend`) continue
+/// to render against that embedded file and source.
+pub fn render_error_map(map: &SourceMap, e: &ResolveError) -> String {
+    use crate::diagnostic::{Loc, render, render_in_map};
+    match e {
+        ResolveError::InModule { file, src, inner } => render_error(file, src, inner),
+        ResolveError::Frontend { file, src, err } => match err {
+            FrontendError::Lex(le) => render(file, src, Loc::point(le.byte()), &le.to_string()),
+            FrontendError::Parse(pe) => {
+                let loc = pe.byte().map(Loc::point).unwrap_or_else(|| Loc::eof(src));
+                render(file, src, loc, &pe.to_string())
+            }
+        },
+        _ => match e.span() {
+            Some(span) => render_in_map(map, Loc::from_span(span), &e.to_string()),
+            None => format!(
+                "error: {e}\n  --> {}\n",
+                map.entry_name().unwrap_or("<unknown>")
+            ),
+        },
+    }
+}
+
 /// Module names must be one safe path segment (no separators, dots, or spaces).
 pub fn is_valid_module_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -214,11 +239,28 @@ pub fn build_include_dirs(cli_dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// Resolve imports and re-exports in `prog` (entry file at `entry_path` with
 /// source `_entry_src`). Strips `(module …)` / `(import …)` / `(reexport …)`
 /// and merges imported items (name-prefixed); re-exports become aliases.
+/// Convenience wrapper that creates a `SourceMap` with the entry source.
+#[allow(dead_code)] // Preserved API for tests/callers.
 pub fn resolve_with_options(
+    prog: &mut Program,
+    entry_path: &Path,
+    entry_src: &str,
+    options: &ResolveOptions,
+) -> Result<(), ResolveError> {
+    let mut sources = SourceMap::with_entry(entry_path.display().to_string(), entry_src);
+    resolve_with_sources(prog, entry_path, entry_src, options, &mut sources)
+}
+
+/// Resolve imports and re-exports in `prog`, recording each imported module's
+/// source in `sources` and shifting merged module spans into virtual global
+/// offsets. The caller must register the entry source at base 0 before
+/// calling (see [`SourceMap::with_entry`]).
+pub fn resolve_with_sources(
     prog: &mut Program,
     entry_path: &Path,
     _entry_src: &str,
     options: &ResolveOptions,
+    sources: &mut SourceMap,
 ) -> Result<(), ResolveError> {
     let entry_dir = entry_path
         .parent()
@@ -232,7 +274,13 @@ pub fn resolve_with_options(
 
     let mut split = split_module(std::mem::take(&mut prog.items), entry_stem, true)?;
 
-    let mut resolver = Resolver::new(&entry_dir, &split.name, entry_path, &options.include_dirs);
+    let mut resolver = Resolver::new(
+        &entry_dir,
+        &split.name,
+        entry_path,
+        &options.include_dirs,
+        sources,
+    );
     let mut merged = Vec::new();
     for (imp, span) in &split.imports {
         resolver.load_module(imp, &entry_dir, *span, &mut merged)?;
@@ -255,8 +303,22 @@ pub fn resolve_with_options(
 }
 
 /// REPL: strip `(module …)` and resolve `(import …)` / `(reexport …)` from the
-/// current directory plus configured include dirs.
+/// current directory plus configured include dirs. Convenience wrapper that
+/// creates a `SourceMap` with an empty `<repl>` entry.
+#[allow(dead_code)] // Preserved API for tests/callers.
 pub fn prepare_repl(prog: &mut Program, options: &ResolveOptions) -> Result<(), ResolveError> {
+    let mut sources = SourceMap::with_entry("<repl>", "");
+    prepare_repl_with_sources(prog, options, &mut sources)
+}
+
+/// REPL variant that records imported module sources in `sources` and shifts
+/// imported spans. The caller must register `<repl>` at base 0 with the source
+/// text that was parsed.
+pub fn prepare_repl_with_sources(
+    prog: &mut Program,
+    options: &ResolveOptions,
+    sources: &mut SourceMap,
+) -> Result<(), ResolveError> {
     let entry_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let entry_path = entry_dir.join("<repl>");
     let mut imports = Vec::new();
@@ -280,7 +342,13 @@ pub fn prepare_repl(prog: &mut Program, options: &ResolveOptions) -> Result<(), 
         }
     }
 
-    let mut resolver = Resolver::new(&entry_dir, "<repl>", &entry_path, &options.include_dirs);
+    let mut resolver = Resolver::new(
+        &entry_dir,
+        "<repl>",
+        &entry_path,
+        &options.include_dirs,
+        sources,
+    );
     let mut merged = Vec::new();
     for (name, span) in &imports {
         resolver.load_module(name, &entry_dir, *span, &mut merged)?;
@@ -305,6 +373,8 @@ pub fn prepare_repl(prog: &mut Program, options: &ResolveOptions) -> Result<(), 
 struct Resolver<'a> {
     entry_dir: &'a Path,
     include_dirs: &'a [PathBuf],
+    /// Source map receiving imported module sources and span bases.
+    sources: &'a mut SourceMap,
     /// Canonical paths already fully loaded (deps merged).
     loaded: HashSet<PathBuf>,
     /// Active import stack as (module name, canonical path) for cycle display
@@ -325,6 +395,7 @@ impl<'a> Resolver<'a> {
         entry_name: &str,
         entry_path: &Path,
         include_dirs: &'a [PathBuf],
+        sources: &'a mut SourceMap,
     ) -> Self {
         let entry_key = canonicalize_key(entry_path);
         let mut names = HashMap::new();
@@ -332,6 +403,7 @@ impl<'a> Resolver<'a> {
         Self {
             entry_dir,
             include_dirs,
+            sources,
             loaded: HashSet::new(),
             // Entry module on the stack so importing it again is a cycle.
             stack: vec![(entry_name.to_string(), entry_key)],
@@ -430,7 +502,14 @@ impl<'a> Resolver<'a> {
             .map_err(|e| wrap_in_module(&file, &src, e))?;
         self.exports.insert(declared.clone(), exports.clone());
         let globals: HashSet<String> = exports.keys().cloned().collect();
-        merged.extend(prefix_items_with_globals(&declared, split.items, &globals));
+        let mut items = prefix_items_with_globals(&declared, split.items, &globals);
+        // Register the module source once (deduped by `loaded`) and move its
+        // validated/prefixed items into the shared global offset space.
+        let offset = self.sources.add(file, src);
+        for it in &mut items {
+            shift_toplevel_spans(it, offset);
+        }
+        merged.extend(items);
         self.loaded.insert(key);
         self.stack.pop();
         Ok(())
@@ -1066,6 +1145,132 @@ fn rewrite_expr<R: FnMut(&str) -> Option<String>>(
     }
 }
 
+fn shift_span(span: &mut Span, offset: usize) {
+    span.start = span.start.saturating_add(offset);
+    span.end = span.end.saturating_add(offset);
+}
+
+fn shift_param_spans(params: &mut [Param], offset: usize) {
+    for p in params {
+        shift_span(&mut p.span, offset);
+    }
+}
+
+fn shift_function_spans(f: &mut Function, offset: usize) {
+    shift_span(&mut f.span, offset);
+    shift_param_spans(&mut f.params, offset);
+    shift_expr_spans(&mut f.body, offset);
+}
+
+/// Shift every source span in a top-level item by `offset` so later
+/// macroexpand/typeck diagnostics can resolve imported locations through the
+/// `SourceMap`. Mirrors the exhaustive traversal in `rewrite_toplevel`.
+fn shift_toplevel_spans(it: &mut TopLevel, offset: usize) {
+    match it {
+        TopLevel::Function(f) => shift_function_spans(f, offset),
+        TopLevel::GenericFunction(g) => {
+            shift_span(&mut g.span, offset);
+            shift_param_spans(&mut g.params, offset);
+            shift_expr_spans(&mut g.body, offset);
+        }
+        TopLevel::Const(c) => {
+            shift_span(&mut c.span, offset);
+            shift_expr_spans(&mut c.value, offset);
+        }
+        TopLevel::Struct(s) => {
+            shift_span(&mut s.span, offset);
+            for f in &mut s.fields {
+                shift_span(&mut f.span, offset);
+            }
+        }
+        TopLevel::Enum(e) => {
+            shift_span(&mut e.span, offset);
+            for v in &mut e.variants {
+                shift_span(&mut v.span, offset);
+            }
+        }
+        TopLevel::Extern(e) => {
+            shift_span(&mut e.span, offset);
+            shift_param_spans(&mut e.params, offset);
+        }
+        TopLevel::Trait(t) => {
+            shift_span(&mut t.span, offset);
+            for m in &mut t.methods {
+                shift_span(&mut m.span, offset);
+                shift_param_spans(&mut m.params, offset);
+            }
+        }
+        TopLevel::Impl(ib) => {
+            shift_span(&mut ib.span, offset);
+            for m in &mut ib.methods {
+                shift_function_spans(m, offset);
+            }
+        }
+        TopLevel::DefMacro(m) => {
+            shift_span(&mut m.span, offset);
+            shift_expr_spans(&mut m.template, offset);
+        }
+        TopLevel::Module { span, .. }
+        | TopLevel::Import { span, .. }
+        | TopLevel::Reexport { span, .. } => shift_span(span, offset),
+    }
+}
+
+/// Shift every source span in an expression tree by `offset`.
+fn shift_expr_spans(expr: &mut Expr, offset: usize) {
+    shift_span(&mut expr.span, offset);
+    match &mut expr.kind {
+        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Break | ExprKind::VecNew { .. } => {}
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            shift_expr_spans(cond, offset);
+            shift_expr_spans(then_branch, offset);
+            shift_expr_spans(else_branch, offset);
+        }
+        ExprKind::Let { bindings, body } => {
+            for b in bindings {
+                shift_span(&mut b.span, offset);
+                shift_expr_spans(&mut b.value, offset);
+            }
+            shift_expr_spans(body, offset);
+        }
+        ExprKind::Do(exprs) => {
+            for e in exprs {
+                shift_expr_spans(e, offset);
+            }
+        }
+        ExprKind::Cast { expr: inner, .. } => shift_expr_spans(inner, offset),
+        ExprKind::Set { value, .. } => shift_expr_spans(value, offset),
+        ExprKind::While { cond, body } => {
+            shift_expr_spans(cond, offset);
+            shift_expr_spans(body, offset);
+        }
+        ExprKind::Loop { body } => shift_expr_spans(body, offset),
+        ExprKind::ArrayLit { elems, .. } => {
+            for e in elems {
+                shift_expr_spans(e, offset);
+            }
+        }
+        ExprKind::BoxOf { expr: inner } => shift_expr_spans(inner, offset),
+        ExprKind::Field { base: inner, .. } => shift_expr_spans(inner, offset),
+        ExprKind::Match { scrutinee, arms } => {
+            shift_expr_spans(scrutinee, offset);
+            for arm in arms {
+                shift_span(&mut arm.span, offset);
+                shift_expr_spans(&mut arm.body, offset);
+            }
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                shift_expr_spans(a, offset);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,7 +1399,8 @@ mod tests {
         fs::write(&p1, "(module shared)\n(defn f [] -> i32 1)\n").unwrap();
         fs::write(&p2, "(module shared)\n(defn f [] -> i32 2)\n").unwrap();
 
-        let mut resolver = Resolver::new(&tmp.0, "entry", &entry, &[]);
+        let mut sources = SourceMap::with_entry("entry.rsp", "(defn main [] -> i32 0)\n");
+        let mut resolver = Resolver::new(&tmp.0, "entry", &entry, &[], &mut sources);
         let mut merged = Vec::new();
         resolver
             .load_module("shared", &d1, Span::new(0, 1), &mut merged)
@@ -2226,5 +2432,128 @@ mod tests {
             function_expr_names(&prog, "main").0,
             vec!["+", "repllib/f", "repllib/g"]
         );
+    }
+
+    #[test]
+    fn imported_module_spans_shift_into_source_map() {
+        let tmp = TempDir::new("span-shift");
+        let entry_src = "(import m)\n(defn main [] -> i32 0)\n";
+        let entry = tmp.write("main.rsp", entry_src);
+        let mod_src = "(module m)\n(defn add [x: i32, y: i32] -> i32 (+ x y))\n";
+        tmp.write("m.rsp", mod_src);
+
+        let mut map = SourceMap::with_entry("main.rsp", entry_src);
+        let mut prog = parser::parse(entry_src).unwrap();
+        resolve_with_sources(
+            &mut prog,
+            &entry,
+            entry_src,
+            &ResolveOptions::default(),
+            &mut map,
+        )
+        .unwrap();
+
+        // Entry items stay at base 0 with their original spans.
+        let raw_entry = parser::parse(entry_src).unwrap();
+        let raw_main = raw_entry
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TopLevel::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let entry_main = find_function(&prog, "main");
+        assert_eq!(entry_main.span, raw_main.span);
+        assert_eq!(
+            map.locate(entry_main.body.span.start),
+            Some(("main.rsp", entry_src, entry_main.body.span.start))
+        );
+
+        // Every imported AST span (item, params, body, nested args) maps back
+        // to the module source at the original local offset.
+        let add = find_function(&prog, "m/add");
+        let (name, src, local) = map.locate(add.span.start).unwrap();
+        assert!(name.ends_with("m.rsp"), "{name}");
+        assert_eq!(src, mod_src);
+        assert_eq!(local, mod_src.find("(defn add").unwrap());
+
+        let (_, _, local_param) = map.locate(add.params[0].span.start).unwrap();
+        assert_eq!(&src[local_param..local_param + 1], "x");
+        let (_, _, local_body) = map.locate(add.body.span.start).unwrap();
+        assert!(src[local_body..].starts_with("(+ x y)"));
+        match &add.body.kind {
+            ExprKind::Call { args, .. } => {
+                let (_, _, local_arg) = map.locate(args[0].span.start).unwrap();
+                assert_eq!(&src[local_arg..local_arg + 1], "x");
+            }
+            other => panic!("expected call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_import_spans_use_their_own_module_sources() {
+        let tmp = TempDir::new("nested-shift");
+        let entry_src = "(import a)\n(defn main [] -> i32 0)\n";
+        let entry = tmp.write("main.rsp", entry_src);
+        let a_src = "(module a)\n(import b)\n(defn fa [] -> i32 (b/fb))\n";
+        let b_src = "(module b)\n(defn fb [] -> i32 42)\n";
+        tmp.write("a.rsp", a_src);
+        tmp.write("b.rsp", b_src);
+
+        let mut map = SourceMap::with_entry("main.rsp", entry_src);
+        let mut prog = parser::parse(entry_src).unwrap();
+        resolve_with_sources(
+            &mut prog,
+            &entry,
+            entry_src,
+            &ResolveOptions::default(),
+            &mut map,
+        )
+        .unwrap();
+
+        let fa = find_function(&prog, "a/fa");
+        let (name, src, local) = map.locate(fa.span.start).unwrap();
+        assert!(name.ends_with("a.rsp"), "{name}");
+        assert_eq!(src, a_src);
+        assert!(src[local..].starts_with("(defn fa"));
+
+        let fb = find_function(&prog, "b/fb");
+        let (name, src, local) = map.locate(fb.span.start).unwrap();
+        assert!(name.ends_with("b.rsp"), "{name}");
+        assert_eq!(src, b_src);
+        assert!(src[local..].starts_with("(defn fb"));
+    }
+
+    #[test]
+    fn render_error_map_renders_entry_span_and_keeps_in_module_origin() {
+        let tmp = TempDir::new("render-map");
+        let entry_src = "(import wrongmod)\n(defn main [] -> i32 0)\n";
+        let entry = tmp.write("main.rsp", entry_src);
+        tmp.write("wrongmod.rsp", "(module actual)\n(defn f [] -> i32 1)\n");
+        let mut map = SourceMap::with_entry("main.rsp", entry_src);
+        let mut prog = parser::parse(entry_src).unwrap();
+        let err = resolve_with_sources(
+            &mut prog,
+            &entry,
+            entry_src,
+            &ResolveOptions::default(),
+            &mut map,
+        )
+        .unwrap_err();
+        let rendered = render_error_map(&map, &err);
+        assert!(rendered.contains("wrongmod.rsp:1:1"), "{rendered}");
+        assert!(rendered.contains("(module actual)"), "{rendered}");
+        assert!(!rendered.contains("main.rsp:"), "{rendered}");
+
+        // Entry-file resolve span still renders against the entry name/source.
+        let entry_err =
+            resolve_src(&tmp.write("bad_entry.rsp", "(import a/b)\n(defn main [] -> i32 0)\n"))
+                .unwrap_err();
+        let bad_src = "(import a/b)\n(defn main [] -> i32 0)\n";
+        let bad_map = SourceMap::with_entry("bad_entry.rsp", bad_src);
+        let rendered = render_error_map(&bad_map, &entry_err);
+        assert!(rendered.contains("bad_entry.rsp:1:1"), "{rendered}");
+        assert!(rendered.contains("(import a/b)"), "{rendered}");
     }
 }
