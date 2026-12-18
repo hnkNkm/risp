@@ -18,6 +18,7 @@ RispString *risp_str_from_cstr(const char *s) {
     size_t n = strlen(s);
     RispString *out = (RispString *)malloc(sizeof(RispString) + n + 1);
     if (!out) {
+        fflush(NULL);
         abort();
     }
     out->refcnt = 1;
@@ -49,6 +50,7 @@ RispString *risp_str_concat(RispString *a, RispString *b) {
     size_t n = (size_t)al + (size_t)bl;
     RispString *out = (RispString *)malloc(sizeof(RispString) + n + 1);
     if (!out) {
+        fflush(NULL);
         abort();
     }
     out->refcnt = 1;
@@ -90,7 +92,7 @@ void risp_array_bounds_fail(int idx, int len) {
         idx,
         len
     );
-    fflush(stderr);
+    fflush(NULL);
     abort();
 }
 
@@ -106,7 +108,7 @@ void risp_arith_fail(int kind) {
         fprintf(stderr, "risp runtime error: arithmetic error\n");
         break;
     }
-    fflush(stderr);
+    fflush(NULL);
     abort();
 }
 
@@ -149,6 +151,7 @@ int64_t risp_f32_to_i64(float x) {
 void *risp_box_alloc(size_t size) {
     void *p = malloc(size ? size : 1);
     if (!p) {
+        fflush(NULL);
         abort();
     }
     return p;
@@ -169,6 +172,7 @@ struct RispVec {
 
 static void risp_vec_fail(const char *msg) {
     fprintf(stderr, "risp runtime error: %s\n", msg);
+    fflush(NULL);
     abort();
 }
 
@@ -223,6 +227,7 @@ void *risp_vec_get_ptr(RispVec *v, int idx) {
             idx,
             risp_vec_len(v)
         );
+        fflush(NULL);
         abort();
     }
     return v->data + (size_t)idx * v->elem_size;
@@ -259,6 +264,7 @@ void *risp_rc_alloc(size_t payload_size) {
     size_t n = sizeof(RispRcHeader) + (payload_size ? payload_size : 1);
     RispRcHeader *h = (RispRcHeader *)malloc(n);
     if (!h) {
+        fflush(NULL);
         abort();
     }
     h->strong = 1;

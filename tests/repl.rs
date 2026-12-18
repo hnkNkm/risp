@@ -477,3 +477,247 @@ fn repl_reexport_implicitly_loads_module() {
         "missing result 42 in stdout:\n{stdout}"
     );
 }
+
+#[test]
+fn repl_crash_isolation_preserves_session() {
+    let out = run_repl(
+        &[],
+        None,
+        "(defn f [] -> i32 7)\n(let [v: (Vec i32) (vec i32)] (vget v 5))\n(f)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("; ok"), "missing ; ok in stdout:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with('7')),
+        "missing result 7 in stdout:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("risp runtime error"),
+        "missing runtime error in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("aborted"),
+        "missing abort message in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("signal") && stderr.contains("SIGABRT"),
+        "missing signal detail in stderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("repl-main") && !stderr.contains("repl-main"),
+        "leaked synthetic wrapper name:\nstdout={stdout}\nstderr={stderr}"
+    );
+}
+
+#[test]
+fn repl_crash_flushes_pre_crash_output_and_continues() {
+    let out = run_repl(
+        &[],
+        None,
+        "(let [v: (Vec i32) (vec i32)] (do (println \"before\") (vget v 5)))\n(+ 1 2)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("before"),
+        "pre-crash println output missing from stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with('3')),
+        "REPL did not continue after crash:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("risp runtime error"),
+        "missing runtime error in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("aborted"),
+        "missing abort message in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn repl_redefinition_last_wins_and_failed_trial_preserves_old() {
+    let out = run_repl(
+        &[],
+        None,
+        "(defn f [] -> i32 11)\n(defn f [] -> i32 22)\n(f)\n(defn f [] -> i32 true)\n(f)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout.lines().filter(|line| line.ends_with("22")).count(),
+        2,
+        "redefined function result 22 should print before and after failed redefinition:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("duplicate definition"),
+        "redefinition was rejected as duplicate:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("type mismatch"),
+        "failed redefinition did not report type error:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("<repl>:1:"),
+        "failed redefinition did not point at input:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("(defn f [] -> i32 true)"),
+        "failed redefinition did not show input line:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("repl-main"),
+        "leaked synthetic wrapper in diagnostic:\n{stderr}"
+    );
+}
+
+#[test]
+fn repl_definition_forms_can_be_redefined() {
+    let out = run_repl(
+        &[],
+        None,
+        "(def c: i32 1)\n(def c: i32 42)\nc\n\
+         (defmacro m [x] (+ x 1))\n(defmacro m [x] (+ x 2))\n(m 5)\n\
+         (struct S [x: i32])\n(struct S [x: i32])\n\
+         (enum E A B)\n(enum E A)\n\
+         (trait T (get [self] -> i32))\n\
+         (impl T for i32 (get [self] -> i32 1))\n\
+         (impl T for i32 (get [self] -> i32 33))\n(get 0)\n\
+         :quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("error"),
+        "redefinition reported an error:\n{stderr}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "const redefinition result 42 missing:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with('7')),
+        "macro redefinition result 7 missing:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with("33")),
+        "impl redefinition result 33 missing:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_import_and_reexport_redefinition() {
+    let tmp = TempDir::new("repl-redef-import");
+    tmp.write(
+        "lib/util.rsp",
+        "(module util)\n(defn double [x: i32] -> i32 (* x 2))\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(
+        &[lib.as_path()],
+        None,
+        "(import util)\n(import util)\n(reexport util)\n(reexport util)\n(double 21)\n\
+         (reexport util/double as dbl)\n(reexport util/double as dbl)\n(dbl 10)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "module-wide reexport result 42 missing:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with("20")),
+        "explicit reexport result 20 missing:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_trailing_comment_expression_evaluates() {
+    let out = run_repl(&[], None, "(+ 1 2) ; (\n:quit\n");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with('3')),
+        "missing result 3 in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_defn_prefix_identifier_is_expression() {
+    let out = run_repl(&[], None, "(defn defnx [] -> i32 1)\n(defnx)\n:quit\n");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    assert!(stdout.contains("; ok"), "missing ; ok in stdout:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with('1')),
+        "missing result 1 in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_expression_error_shows_user_input_not_wrapper() {
+    let out = run_repl(&[], None, "(defn f [] -> i32 1)\n(+ unknown 1)\n:quit\n");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("<repl>:1:"),
+        "diagnostic missing user input location:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("(+ unknown 1)"),
+        "diagnostic missing user input line:\n{stderr}"
+    );
+    assert!(stderr.contains('^'), "diagnostic missing caret:\n{stderr}");
+    assert!(
+        !stderr.contains("repl-main"),
+        "diagnostic leaked synthetic wrapper:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("(defn f [] -> i32 1)"),
+        "diagnostic should show only the failing input line:\n{stderr}"
+    );
+}
