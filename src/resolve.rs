@@ -5,21 +5,21 @@
 //! - One file = one module. Optional `(module name)` as the first top-level form;
 //!   otherwise the module name is the file stem.
 //! - `(import name)` loads `name.rsp` from the importer's directory, then the
-//!   entry file's directory.
+//!   entry file's directory, then the configured include directories
+//!   (`-I/--include` followed by `RISP_PATH`).
 //! - Imported globals are prefixed with `mod/` (e.g. `add` → `math/add`) and
 //!   merged into the entry program. Import cycles are rejected.
 
 use crate::ast::*;
 use crate::parser::{self, FrontendError};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ResolveError {
-    #[error("import not supported in REPL")]
-    ImportInRepl,
     #[error("(module …) must be the first top-level form")]
     ModuleNotFirst(Span),
     #[error(
@@ -79,8 +79,7 @@ impl ResolveError {
             | ResolveError::ModuleNameCollision { span: s, .. }
             | ResolveError::NotFound { span: s, .. }
             | ResolveError::Io { span: s, .. } => Some(*s),
-            ResolveError::ImportInRepl
-            | ResolveError::Cycle(_)
+            ResolveError::Cycle(_)
             | ResolveError::InModule { .. }
             | ResolveError::Frontend { .. } => None,
         }
@@ -141,12 +140,43 @@ fn wrap_in_module(file: &str, src: &str, err: ResolveError) -> ResolveError {
     }
 }
 
+/// Resolve options shared by CLI builds and the REPL.
+#[derive(Debug, Default, Clone)]
+pub struct ResolveOptions {
+    /// Search directories after the importer and entry dirs, in order.
+    /// Callers typically build this with [`build_include_dirs`], which puts
+    /// CLI `-I` dirs before `RISP_PATH` entries.
+    pub include_dirs: Vec<PathBuf>,
+}
+
+/// Parse a `RISP_PATH`-style value into directories, ignoring empty entries.
+pub fn parse_risp_path(value: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(value)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn combine_include_dirs(cli_dirs: &[PathBuf], risp_path: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut dirs = cli_dirs.to_vec();
+    if let Some(value) = risp_path {
+        dirs.extend(parse_risp_path(value));
+    }
+    dirs
+}
+
+/// Build the include-directory list: CLI `-I` dirs first, then `RISP_PATH`.
+pub fn build_include_dirs(cli_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let risp_path = std::env::var_os("RISP_PATH");
+    combine_include_dirs(cli_dirs, risp_path.as_deref())
+}
+
 /// Resolve imports in `prog` (entry file at `entry_path` with source `_entry_src`).
 /// Strips `(module …)` / `(import …)` and merges imported items (name-prefixed).
-pub fn resolve(
+pub fn resolve_with_options(
     prog: &mut Program,
     entry_path: &Path,
     _entry_src: &str,
+    options: &ResolveOptions,
 ) -> Result<(), ResolveError> {
     let entry_dir = entry_path
         .parent()
@@ -160,7 +190,7 @@ pub fn resolve(
 
     let mut split = split_module(std::mem::take(&mut prog.items), entry_stem, true)?;
 
-    let mut resolver = Resolver::new(&entry_dir, &split.name, entry_path);
+    let mut resolver = Resolver::new(&entry_dir, &split.name, entry_path, &options.include_dirs);
     let mut merged = Vec::new();
     for (imp, span) in &split.imports {
         resolver.load_module(imp, &entry_dir, *span, &mut merged)?;
@@ -171,22 +201,38 @@ pub fn resolve(
     Ok(())
 }
 
-/// REPL: reject `(import …)`; strip `(module …)`.
-pub fn prepare_repl(prog: &mut Program) -> Result<(), ResolveError> {
+/// REPL: strip `(module …)` and resolve `(import …)` from the current directory
+/// plus configured include dirs.
+pub fn prepare_repl(prog: &mut Program, options: &ResolveOptions) -> Result<(), ResolveError> {
+    let entry_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let entry_path = entry_dir.join("<repl>");
+    let mut imports = Vec::new();
     let mut kept = Vec::with_capacity(prog.items.len());
     for it in prog.items.drain(..) {
         match it {
-            TopLevel::Import { .. } => return Err(ResolveError::ImportInRepl),
+            TopLevel::Import { name, span } => {
+                validate_module_name(&name, span)?;
+                imports.push((name, span));
+            }
             TopLevel::Module { .. } => {}
             other => kept.push(other),
         }
     }
-    prog.items = kept;
+
+    let mut resolver = Resolver::new(&entry_dir, "<repl>", &entry_path, &options.include_dirs);
+    let mut merged = Vec::new();
+    for (name, span) in &imports {
+        resolver.load_module(name, &entry_dir, *span, &mut merged)?;
+    }
+
+    merged.append(&mut kept);
+    prog.items = merged;
     Ok(())
 }
 
 struct Resolver<'a> {
     entry_dir: &'a Path,
+    include_dirs: &'a [PathBuf],
     /// Canonical paths already fully loaded (deps merged).
     loaded: HashSet<PathBuf>,
     /// Active import stack as (module name, canonical path) for cycle display
@@ -197,12 +243,18 @@ struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(entry_dir: &'a Path, entry_name: &str, entry_path: &Path) -> Self {
+    fn new(
+        entry_dir: &'a Path,
+        entry_name: &str,
+        entry_path: &Path,
+        include_dirs: &'a [PathBuf],
+    ) -> Self {
         let entry_key = canonicalize_key(entry_path);
         let mut names = HashMap::new();
         names.insert(entry_name.to_string(), entry_key.clone());
         Self {
             entry_dir,
+            include_dirs,
             loaded: HashSet::new(),
             // Entry module on the stack so importing it again is a cycle.
             stack: vec![(entry_name.to_string(), entry_key)],
@@ -217,7 +269,7 @@ impl<'a> Resolver<'a> {
         at: Span,
         merged: &mut Vec<TopLevel>,
     ) -> Result<(), ResolveError> {
-        let path = find_module(name, from_dir, self.entry_dir, at)?;
+        let path = find_module(name, from_dir, self.entry_dir, self.include_dirs, at)?;
         let key = canonicalize_key(&path);
 
         if let Some(first) = self.names.get(name)
@@ -276,7 +328,7 @@ impl<'a> Resolver<'a> {
             .or_insert_with(|| key.clone());
 
         self.stack.push((name.to_string(), key.clone()));
-        let parent = key
+        let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(from_dir);
@@ -296,16 +348,25 @@ fn find_module(
     name: &str,
     from_dir: &Path,
     entry_dir: &Path,
+    include_dirs: &[PathBuf],
     span: Span,
 ) -> Result<PathBuf, ResolveError> {
-    let mut searched = Vec::new();
-    for dir in [from_dir, entry_dir] {
-        let cand = dir.join(format!("{name}.rsp"));
-        searched.push(cand.display().to_string());
+    let file_name = format!("{name}.rsp");
+    let mut attempted: Vec<PathBuf> = Vec::new();
+    for dir in std::iter::once(from_dir)
+        .chain(std::iter::once(entry_dir))
+        .chain(include_dirs.iter().map(PathBuf::as_path))
+    {
+        let cand = dir.join(&file_name);
+        if attempted.contains(&cand) {
+            continue;
+        }
         if cand.is_file() {
             return Ok(cand);
         }
+        attempted.push(cand);
     }
+    let searched = attempted.iter().map(|p| p.display().to_string()).collect();
     Err(ResolveError::NotFound {
         name: name.to_string(),
         searched,
@@ -677,11 +738,34 @@ mod tests {
         }
     }
 
-    fn resolve_src(path: &Path) -> Result<Program, ResolveError> {
+    fn resolve_src_with(path: &Path, options: &ResolveOptions) -> Result<Program, ResolveError> {
         let src = fs::read_to_string(path).expect("read entry");
         let mut prog = parser::parse(&src).expect("parse entry");
-        resolve(&mut prog, path, &src)?;
+        resolve_with_options(&mut prog, path, &src, options)?;
         Ok(prog)
+    }
+
+    fn resolve_src(path: &Path) -> Result<Program, ResolveError> {
+        resolve_src_with(path, &ResolveOptions::default())
+    }
+
+    fn function_names(prog: &Program) -> Vec<&str> {
+        prog.items
+            .iter()
+            .filter_map(|it| match it {
+                TopLevel::Function(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn write_marker_module(dir: &Path, marker: &str) {
+        fs::create_dir_all(dir).expect("create module dir");
+        fs::write(
+            dir.join("util.rsp"),
+            format!("(module util)\n(defn {marker} [] -> i32 1)\n"),
+        )
+        .expect("write module");
     }
 
     #[test]
@@ -740,7 +824,7 @@ mod tests {
         fs::write(&p1, "(module shared)\n(defn f [] -> i32 1)\n").unwrap();
         fs::write(&p2, "(module shared)\n(defn f [] -> i32 2)\n").unwrap();
 
-        let mut resolver = Resolver::new(&tmp.0, "entry", &entry);
+        let mut resolver = Resolver::new(&tmp.0, "entry", &entry, &[]);
         let mut merged = Vec::new();
         resolver
             .load_module("shared", &d1, Span::new(0, 1), &mut merged)
@@ -885,10 +969,230 @@ mod tests {
     }
 
     #[test]
-    fn prepare_repl_rejects_import() {
-        let src = "(import math)\n(defn main [] -> i32 0)";
+    fn parse_risp_path_handles_multiple_and_ignores_empty_entries() {
+        let joined = std::env::join_paths([
+            Path::new("first"),
+            Path::new(""),
+            Path::new("second"),
+            Path::new(""),
+        ])
+        .unwrap();
+        assert_eq!(
+            parse_risp_path(&joined),
+            vec![PathBuf::from("first"), PathBuf::from("second")]
+        );
+        assert!(parse_risp_path(OsStr::new("")).is_empty());
+        assert_eq!(
+            parse_risp_path(OsStr::new("only")),
+            vec![PathBuf::from("only")]
+        );
+    }
+
+    #[test]
+    fn combine_include_dirs_orders_cli_before_risp_path() {
+        let env =
+            std::env::join_paths([Path::new("env1"), Path::new(""), Path::new("env2")]).unwrap();
+        let dirs = combine_include_dirs(&[PathBuf::from("cli")], Some(&env));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("cli"),
+                PathBuf::from("env1"),
+                PathBuf::from("env2")
+            ]
+        );
+        assert_eq!(
+            combine_include_dirs(&[PathBuf::from("cli")], None),
+            vec![PathBuf::from("cli")]
+        );
+    }
+
+    #[test]
+    fn search_precedence_importer_dir_beats_entry_and_include_dirs() {
+        let tmp = TempDir::new("precedence-importer");
+        let entry_dir = tmp.0.join("entry");
+        let importer_lib = tmp.0.join("importer_lib");
+        let inc = tmp.0.join("inc");
+
+        write_marker_module(&importer_lib, "from_importer");
+        write_marker_module(&entry_dir, "from_entry");
+        write_marker_module(&inc, "from_inc");
+        fs::create_dir_all(&importer_lib).unwrap();
+        fs::write(
+            importer_lib.join("a.rsp"),
+            "(module a)\n(import util)\n(defn fa [] -> i32 1)\n",
+        )
+        .unwrap();
+
+        let entry = tmp.write("entry/main.rsp", "(import a)\n(defn main [] -> i32 0)\n");
+        let options = ResolveOptions {
+            include_dirs: vec![importer_lib, inc],
+        };
+        let prog = resolve_src_with(&entry, &options).unwrap();
+        assert_eq!(
+            function_names(&prog),
+            vec!["util/from_importer", "a/fa", "main"]
+        );
+    }
+
+    #[test]
+    fn search_precedence_entry_dir_then_include_dir_order() {
+        let tmp = TempDir::new("precedence-entry-include");
+        let entry_dir = tmp.0.join("entry");
+        let inc1 = tmp.0.join("inc1");
+        let inc2 = tmp.0.join("inc2");
+
+        write_marker_module(&entry_dir, "from_entry");
+        write_marker_module(&inc1, "from_inc1");
+        write_marker_module(&inc2, "from_inc2");
+        let entry = tmp.write("entry/main.rsp", "(import util)\n(defn main [] -> i32 0)\n");
+
+        let options = ResolveOptions {
+            include_dirs: vec![inc1, inc2.clone()],
+        };
+        let prog = resolve_src_with(&entry, &options).unwrap();
+        assert_eq!(function_names(&prog), vec!["util/from_entry", "main"]);
+
+        fs::remove_file(entry_dir.join("util.rsp")).unwrap();
+        let prog = resolve_src_with(&entry, &options).unwrap();
+        assert_eq!(function_names(&prog), vec!["util/from_inc1", "main"]);
+
+        let only_inc2 = ResolveOptions {
+            include_dirs: vec![inc2],
+        };
+        let prog = resolve_src_with(&entry, &only_inc2).unwrap();
+        assert_eq!(function_names(&prog), vec!["util/from_inc2", "main"]);
+    }
+
+    #[test]
+    fn cli_include_dirs_win_over_risp_path_entries() {
+        let tmp = TempDir::new("precedence-cli-env");
+        let cli_dir = tmp.0.join("cli");
+        let env_dir = tmp.0.join("env");
+        write_marker_module(&cli_dir, "from_cli");
+        write_marker_module(&env_dir, "from_env");
+        let entry = tmp.write("entry/main.rsp", "(import util)\n(defn main [] -> i32 0)\n");
+
+        let env_value = std::env::join_paths([env_dir.as_path(), Path::new("")]).unwrap();
+        let include_dirs = combine_include_dirs(std::slice::from_ref(&cli_dir), Some(&env_value));
+        assert_eq!(include_dirs, vec![cli_dir, env_dir]);
+
+        let prog = resolve_src_with(&entry, &ResolveOptions { include_dirs }).unwrap();
+        assert_eq!(function_names(&prog), vec!["util/from_cli", "main"]);
+    }
+
+    #[test]
+    fn not_found_lists_all_attempted_candidates_in_order() {
+        let tmp = TempDir::new("searched-order");
+        let inc1 = tmp.0.join("inc1");
+        let inc2 = tmp.0.join("inc2");
+        fs::create_dir_all(&inc1).unwrap();
+        fs::create_dir_all(&inc2).unwrap();
+        let entry = tmp.write(
+            "entry/main.rsp",
+            "(import missing)\n(defn main [] -> i32 0)\n",
+        );
+        let options = ResolveOptions {
+            include_dirs: vec![inc1.clone(), inc2.clone()],
+        };
+        let err = resolve_src_with(&entry, &options).unwrap_err();
+        match err {
+            ResolveError::NotFound { name, searched, .. } => {
+                assert_eq!(name, "missing");
+                let entry_dir = tmp.0.join("entry");
+                assert_eq!(
+                    searched,
+                    vec![
+                        entry_dir.join("missing.rsp").display().to_string(),
+                        inc1.join("missing.rsp").display().to_string(),
+                        inc2.join("missing.rsp").display().to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_not_found_searched_order_starts_with_importer_dir() {
+        let tmp = TempDir::new("nested-searched-order");
+        let inc1 = tmp.0.join("inc1");
+        let inc2 = tmp.0.join("inc2");
+        fs::create_dir_all(&inc1).unwrap();
+        fs::create_dir_all(&inc2).unwrap();
+        fs::write(
+            inc1.join("a.rsp"),
+            "(module a)\n(import missing)\n(defn fa [] -> i32 1)\n",
+        )
+        .unwrap();
+        let entry = tmp.write("entry/main.rsp", "(import a)\n(defn main [] -> i32 0)\n");
+        let options = ResolveOptions {
+            include_dirs: vec![inc1.clone(), inc2.clone()],
+        };
+        let err = resolve_src_with(&entry, &options).unwrap_err();
+        let inner = match err {
+            ResolveError::InModule { inner, .. } => *inner,
+            other => panic!("expected InModule, got {other:?}"),
+        };
+        match inner {
+            ResolveError::NotFound { searched, .. } => {
+                let entry_dir = tmp.0.join("entry");
+                assert_eq!(
+                    searched,
+                    vec![
+                        inc1.join("missing.rsp").display().to_string(),
+                        entry_dir.join("missing.rsp").display().to_string(),
+                        inc2.join("missing.rsp").display().to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prepare_repl_resolves_import_and_strips_module() {
+        let tmp = TempDir::new("repl-import");
+        let lib = tmp.0.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            lib.join("replutil.rsp"),
+            "(module replutil)\n(defn f [] -> i32 1)\n",
+        )
+        .unwrap();
+        let src = "(module ignored)\n(import replutil)\n(defn main [] -> i32 0)";
         let mut prog = parser::parse(src).unwrap();
-        let err = prepare_repl(&mut prog).unwrap_err();
-        assert!(matches!(err, ResolveError::ImportInRepl));
+        let options = ResolveOptions {
+            include_dirs: vec![lib],
+        };
+        prepare_repl(&mut prog, &options).unwrap();
+        assert_eq!(function_names(&prog), vec!["replutil/f", "main"]);
+    }
+
+    #[test]
+    fn prepare_repl_missing_import_reports_not_found() {
+        let tmp = TempDir::new("repl-missing");
+        let lib = tmp.0.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let src = "(import repl_missing_mod)\n(defn main [] -> i32 0)";
+        let mut prog = parser::parse(src).unwrap();
+        let options = ResolveOptions {
+            include_dirs: vec![lib.clone()],
+        };
+        let err = prepare_repl(&mut prog, &options).unwrap_err();
+        match err {
+            ResolveError::NotFound { name, searched, .. } => {
+                assert_eq!(name, "repl_missing_mod");
+                let cwd = std::env::current_dir().unwrap();
+                assert_eq!(
+                    searched,
+                    vec![
+                        cwd.join("repl_missing_mod.rsp").display().to_string(),
+                        lib.join("repl_missing_mod.rsp").display().to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
     }
 }

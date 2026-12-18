@@ -28,6 +28,9 @@ impl TempDir {
 
     fn write(&self, name: &str, content: &str) -> PathBuf {
         let path = self.0.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
         fs::write(&path, content).expect("write temp file");
         path
     }
@@ -39,17 +42,47 @@ impl Drop for TempDir {
     }
 }
 
-fn build(tmp: &TempDir, entry: &Path) -> Output {
+fn risp_cmd() -> Command {
+    let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_risp")));
+    cmd.env_remove("RISP_PATH");
+    cmd
+}
+
+fn build_with_options(
+    tmp: &TempDir,
+    entry: &Path,
+    include_dirs: &[&Path],
+    risp_path: Option<&OsStr>,
+    include_before_subcommand: bool,
+) -> Output {
     let out = tmp.0.join("out");
-    Command::new(PathBuf::from(env!("CARGO_BIN_EXE_risp")))
-        .args([
-            OsStr::new("build"),
-            entry.as_os_str(),
-            OsStr::new("-o"),
-            out.as_os_str(),
-        ])
+    let mut cmd = risp_cmd();
+    if let Some(p) = risp_path {
+        cmd.env("RISP_PATH", p);
+    }
+    if include_before_subcommand {
+        for dir in include_dirs {
+            cmd.arg("-I").arg(dir);
+        }
+        cmd.arg("build");
+    } else {
+        cmd.arg("build");
+        for dir in include_dirs {
+            cmd.arg("-I").arg(dir);
+        }
+    }
+    cmd.arg(entry).arg("-o").arg(&out);
+    cmd.output().expect("spawn risp build")
+}
+
+fn build(tmp: &TempDir, entry: &Path) -> Output {
+    build_with_options(tmp, entry, &[], None, false)
+}
+
+fn run_built(tmp: &TempDir) -> Output {
+    Command::new(tmp.0.join("out"))
         .output()
-        .expect("spawn risp build")
+        .expect("run built binary")
 }
 
 #[test]
@@ -118,4 +151,172 @@ fn absolute_import_path_is_rejected_before_filesystem_lookup() {
     assert!(stderr.contains("main.rsp:1:1"), "{stderr}");
     assert!(!stderr.contains("not found"), "{stderr}");
     assert!(!stderr.contains("searched"), "{stderr}");
+}
+
+#[test]
+fn cli_include_dir_resolves_import_for_build() {
+    let tmp = TempDir::new("include-build");
+    tmp.write(
+        "lib/util.rsp",
+        "(module util)\n(defn answer [] -> i32 42)\n",
+    );
+    let entry = tmp.write(
+        "main.rsp",
+        "(import util)\n(defn main [] -> i32 (do (println (util/answer)) 0))\n",
+    );
+
+    let out = build(&tmp, &entry);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not found"), "{stderr}");
+
+    let lib = tmp.0.join("lib");
+    let out = build_with_options(&tmp, &entry, &[lib.as_path()], None, false);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+
+    // Global `-I` is accepted before the subcommand as well.
+    let out = build_with_options(&tmp, &entry, &[lib.as_path()], None, true);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+}
+
+#[test]
+fn risp_path_resolves_and_cli_include_wins() {
+    let tmp = TempDir::new("risp-path");
+    tmp.write(
+        "env1/util.rsp",
+        "(module util)\n(defn answer [] -> i32 5)\n",
+    );
+    tmp.write(
+        "env2/util.rsp",
+        "(module util)\n(defn answer [] -> i32 6)\n",
+    );
+    tmp.write("cli/util.rsp", "(module util)\n(defn answer [] -> i32 7)\n");
+    let entry = tmp.write(
+        "main.rsp",
+        "(import util)\n(defn main [] -> i32 (do (println (util/answer)) 0))\n",
+    );
+    let env1 = tmp.0.join("env1");
+    let env2 = tmp.0.join("env2");
+    let cli = tmp.0.join("cli");
+    let risp_path = std::env::join_paths([env1.as_path(), Path::new(""), env2.as_path()]).unwrap();
+
+    let out = build_with_options(&tmp, &entry, &[], Some(&risp_path), false);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "5");
+
+    let out = build_with_options(&tmp, &entry, &[cli.as_path()], Some(&risp_path), false);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");
+}
+
+#[test]
+fn import_search_precedence_entry_dir_then_include_dirs() {
+    let tmp = TempDir::new("search-precedence");
+    tmp.write(
+        "entry/util.rsp",
+        "(module util)\n(defn answer [] -> i32 1)\n",
+    );
+    tmp.write(
+        "inc1/util.rsp",
+        "(module util)\n(defn answer [] -> i32 2)\n",
+    );
+    tmp.write(
+        "inc2/util.rsp",
+        "(module util)\n(defn answer [] -> i32 3)\n",
+    );
+    let entry = tmp.write(
+        "entry/main.rsp",
+        "(import util)\n(defn main [] -> i32 (do (println (util/answer)) 0))\n",
+    );
+    let entry_dir = tmp.0.join("entry");
+    let inc1 = tmp.0.join("inc1");
+    let inc2 = tmp.0.join("inc2");
+
+    let out = build_with_options(&tmp, &entry, &[inc1.as_path(), inc2.as_path()], None, false);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "1");
+
+    fs::remove_file(entry_dir.join("util.rsp")).unwrap();
+    let out_path = tmp.0.join("out");
+    let build_out = risp_cmd()
+        .args(["build", "--include"])
+        .arg(&inc1)
+        .arg("--include")
+        .arg(&inc2)
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .expect("spawn risp build");
+    assert!(
+        build_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "2");
+
+    let out = build_with_options(&tmp, &entry, &[inc2.as_path()], None, false);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "3");
+}
+
+#[test]
+fn cli_include_dir_resolves_import_for_run() {
+    let tmp = TempDir::new("include-run");
+    tmp.write(
+        "lib/util.rsp",
+        "(module util)\n(defn answer [] -> i32 42)\n",
+    );
+    tmp.write(
+        "main.rsp",
+        "(import util)\n(defn main [] -> i32 (do (println (util/answer)) 0))\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = risp_cmd()
+        .current_dir(&tmp.0)
+        .args(["run", "-I"])
+        .arg(&lib)
+        .arg("main.rsp")
+        .output()
+        .expect("spawn risp run");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 }

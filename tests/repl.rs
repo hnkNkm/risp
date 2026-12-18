@@ -1,7 +1,68 @@
 //! Smoke test for `risp repl` via piped stdin.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "risp-repl-{}-{tag}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let path = self.0.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(&path, content).expect("write temp file");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_repl(include_dirs: &[&Path], risp_path: Option<&std::ffi::OsStr>, input: &str) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_risp"));
+    cmd.env_remove("RISP_PATH");
+    cmd.arg("repl");
+    for dir in include_dirs {
+        cmd.arg("-I").arg(dir);
+    }
+    if let Some(p) = risp_path {
+        cmd.env("RISP_PATH", p);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn risp repl");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait")
+}
 
 #[test]
 fn repl_piped_session() {
@@ -224,4 +285,64 @@ fn repl_piped_runtime_ops() {
             "missing {expected:?} in stdout:\n{stdout}"
         );
     }
+}
+
+#[test]
+fn repl_import_from_include_dir() {
+    let tmp = TempDir::new("repl-include");
+    tmp.write(
+        "lib/util.rsp",
+        "(module util)\n(defn double [x: i32] -> i32 (* x 2))\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(
+        &[lib.as_path()],
+        None,
+        "(import util)\n(util/double 21)\n(defn quad [x: i32] -> i32 (util/double (util/double x)))\n(quad 10)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("; ok"), "missing ; ok in stdout:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "missing result 42 in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with("40")),
+        "missing result 40 in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn repl_import_from_risp_path() {
+    let tmp = TempDir::new("repl-risp-path");
+    tmp.write(
+        "lib/util.rsp",
+        "(module util)\n(defn answer [] -> i32 42)\n",
+    );
+    let lib = tmp.0.join("lib");
+    let out = run_repl(
+        &[],
+        Some(lib.as_os_str()),
+        "(import util)\n(util/answer)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("; ok"), "missing ; ok in stdout:\n{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "missing result 42 in stdout:\n{stdout}"
+    );
 }
