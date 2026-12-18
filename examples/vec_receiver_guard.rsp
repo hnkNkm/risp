@@ -1,0 +1,21 @@
+; Place Vec receivers guard the root local during later argument evaluation.
+;;! stdout: ok: vec-receiver-guard
+;;! exit: 0
+
+(struct Point [x: i32, y: i32])
+(struct Holder [v: (Vec i32), n: i32])
+
+(defn main [] -> i32
+  (let [p: (Vec Point) (vec Point)
+        h: Holder (Holder (vec i32) 4)]
+    (do
+      (vpush! p (Point 1 2))
+      (vpush! p (Point (field (vget-ref p 0) x) 3))
+      (vpush! (field h v) (do (vlen (field h v)) 7))
+      (let [r: (Ref Point) (vget-ref p 1)]
+        (if (and (= (field r x) 1)
+                 (and (= (field r y) 3)
+                      (and (= (vlen (field h v)) 1)
+                           (= (field h n) 4))))
+          (do (println "ok: vec-receiver-guard") 0)
+          (do (println "FAIL: vec-receiver-guard") 1))))))

@@ -1,0 +1,15 @@
+; Rvalue Vec receivers are consumed as owned temporaries; using them once is safe.
+;;! stdout: ok: vec-temp-receiver
+;;! exit: 0
+
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32)
+        v2: (Vec i32) (vec i32)]
+    (do
+      (vpush! v1 10)
+      (vpush! v2 20)
+      (vpush! v2 21)
+      (let [n: i32 (vlen (if true v1 v2))]
+        (if (= n 1)
+          (do (println "ok: vec-temp-receiver") 0)
+          (do (println "FAIL: vec-temp-receiver") 1))))))

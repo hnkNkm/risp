@@ -1,0 +1,9 @@
+; Mutating the Vec receiver inside the value argument is rejected.
+;;! error_at: 8:29
+;;! error_contains: cannot mutate "v" while it is borrowed
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v (do (vpush! v 1) 5))
+      0)))

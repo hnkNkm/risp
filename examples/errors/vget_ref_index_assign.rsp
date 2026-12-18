@@ -1,0 +1,12 @@
+; vget-ref borrows the Vec before its index is checked.
+;;! error_at: 11:23
+;;! error_contains: cannot assign to "v" while it is borrowed
+
+(struct Point [x: i32, y: i32])
+
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1 2))
+      (vget-ref v (do (set! v (vec Point)) 0))
+      0)))

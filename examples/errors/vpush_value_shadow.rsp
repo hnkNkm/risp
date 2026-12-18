@@ -1,0 +1,9 @@
+; Shadowing the Vec receiver inside the value argument is rejected.
+;;! error_at: 8:23
+;;! error_contains: cannot shadow local "v" while it is borrowed
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v (let [v: (Vec i32) (vec i32)] 5))
+      0)))

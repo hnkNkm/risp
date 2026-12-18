@@ -531,27 +531,41 @@ fn check_reserved_name(name: &str, span: Span) -> Result<(), TypeError> {
     }
 }
 
-fn sanitize_ident_part(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+/// Injectively encode one component of an LLVM symbol name. ASCII
+/// alphanumerics are kept; every other UTF-8 byte becomes `_xx` (lowercase
+/// hex). The encoded bytes are prefixed with their decimal length and `_`, so
+/// concatenated components parse unambiguously even though escapes contain
+/// `_` and identifiers may contain `-`/`_`/`/`.
+fn encode_symbol_component(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            escaped.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(escaped, "_{b:02x}");
+        }
+    }
+    format!("{}_{}", escaped.len(), escaped)
 }
 
 /// Mangle an impl method to a unique LLVM / fn-table name.
-/// Type display is sanitized: non-alphanumeric chars become `_`.
 pub fn mangle_method(trait_name: &str, ty: &Type, method: &str) -> String {
-    let ty_s = sanitize_ident_part(&ty.to_string());
-    format!("__risp_{trait_name}_{ty_s}_{method}")
+    format!(
+        "__risp_method_{}{}{}",
+        encode_symbol_component(trait_name),
+        encode_symbol_component(&ty.to_string()),
+        encode_symbol_component(method)
+    )
 }
 
 /// Mangle a monomorphized generic function.
 pub fn mangle_mono(name: &str, tys: &[Type]) -> String {
-    let name_s = sanitize_ident_part(name);
-    let ty_parts: Vec<String> = tys
-        .iter()
-        .map(|t| sanitize_ident_part(&t.to_string()))
-        .collect();
-    format!("__risp_mono_{name_s}_{}", ty_parts.join("_"))
+    let mut mangled = format!("__risp_mono_{}", encode_symbol_component(name));
+    for ty in tys {
+        mangled.push_str(&encode_symbol_component(&ty.to_string()));
+    }
+    mangled
 }
 
 #[derive(Debug, Clone)]
@@ -1246,11 +1260,13 @@ impl TypeCk {
                 let ct = self.check_expr(cond, env, borrows, UseMode::Move)?;
                 expect(&Type::Bool, &ct, cond_span)?;
                 let before = env.clone();
-                let (tt, tinfo) = self.check_expr_prov(then_branch, env, borrows, mode)?;
+                // Codegen evaluates branch results as consumed values; only a
+                // place expression can be observed without moving.
+                let (tt, tinfo) = self.check_expr_prov(then_branch, env, borrows, UseMode::Move)?;
                 let after_then = env.clone();
                 *env = before.clone();
                 let et_span = else_branch.span;
-                let (et, einfo) = self.check_expr_prov(else_branch, env, borrows, mode)?;
+                let (et, einfo) = self.check_expr_prov(else_branch, env, borrows, UseMode::Move)?;
                 let after_else = env.clone();
                 *env = before;
                 for (name, local) in env.iter_mut() {
@@ -1310,7 +1326,7 @@ impl TypeCk {
                     env.insert(b.name.clone(), local);
                     introduced.insert(b.name.clone());
                 }
-                let (bt, binfo) = self.check_expr_prov(body, env, borrows, mode)?;
+                let (bt, binfo) = self.check_expr_prov(body, env, borrows, UseMode::Move)?;
                 for src in borrows.sources_of(&binfo.tokens) {
                     if introduced.contains(&src) {
                         return Err(TypeError::RefOutlivesSource {
@@ -1361,8 +1377,7 @@ impl TypeCk {
                 let mut last_info = ExprInfo::default();
                 let n = exprs.len();
                 for (i, ex) in exprs.iter_mut().enumerate() {
-                    let m = if i + 1 == n { mode } else { UseMode::Move };
-                    let (t, ei) = self.check_expr_prov(ex, env, borrows, m)?;
+                    let (t, ei) = self.check_expr_prov(ex, env, borrows, UseMode::Move)?;
                     last = t;
                     if i + 1 == n {
                         last_info = ei;
@@ -1474,7 +1489,17 @@ impl TypeCk {
                 }
             }
             ExprKind::Field { base, field } => {
-                let (bt, mut binfo) = self.check_expr_prov(base, env, borrows, UseMode::Ref)?;
+                // Codegen addresses place bases (local `Var` or `Field` chain
+                // rooted at one) in place, but evaluates any other base as an
+                // owned temporary in Move mode and drops the rest after field
+                // extraction. Match that mode so branch/locals are marked
+                // moved instead of being reused after their storage is gone.
+                let base_mode = if is_place_expr(base) {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let (bt, mut binfo) = self.check_expr_prov(base, env, borrows, base_mode)?;
                 let via_ref = matches!(&bt, Type::Ref(_));
                 let Some(n) = named_struct_of(&bt) else {
                     return Err(TypeError::FieldOnNonStruct(bt, span));
@@ -1505,20 +1530,12 @@ impl TypeCk {
                 field_ty
             }
             ExprKind::Match { scrutinee, arms } => {
-                let (ty, minfo) = self.check_match(scrutinee, arms, env, borrows, span, mode)?;
+                let (ty, minfo) = self.check_match(scrutinee, arms, env, borrows, span)?;
                 info = minfo;
                 ty
             }
             ExprKind::Call { callee, args } => {
-                let ty = self.check_call(callee, args, env, borrows, span)?;
-                if (callee == "borrow" || callee == "vget-ref")
-                    && matches!(ty, Type::Ref(_))
-                    && let Some(ExprKind::Var(name)) = args.first().map(|a| &a.kind)
-                {
-                    let id = borrows.fresh_token(name.clone());
-                    info.tokens = vec![id];
-                }
-                ty
+                self.check_call(callee, args, env, borrows, span, &mut info.tokens)?
             }
         };
         e.ty = Some(ty.clone());
@@ -1532,7 +1549,6 @@ impl TypeCk {
         env: &mut Env,
         borrows: &mut BorrowCtx,
         span: Span,
-        mode: UseMode,
     ) -> Result<(Type, ExprInfo), TypeError> {
         let st = self.check_expr(scrutinee, env, borrows, UseMode::Move)?;
         let Type::Named(ename) = &st else {
@@ -1589,7 +1605,8 @@ impl TypeCk {
                 None
             };
 
-            let (bt, arm_info) = self.check_expr_prov(&mut arm.body, env, borrows, mode)?;
+            let (bt, arm_info) =
+                self.check_expr_prov(&mut arm.body, env, borrows, UseMode::Move)?;
             if let Some((bname, _)) = &prev
                 && borrows
                     .sources_of(&arm_info.tokens)
@@ -1692,6 +1709,7 @@ impl TypeCk {
         env: &mut Env,
         borrows: &mut BorrowCtx,
         call_span: Span,
+        result_tokens: &mut Vec<BorrowTokenId>,
     ) -> Result<Type, TypeError> {
         // Canonical call resolution order (mirrors Codegen::emit_call):
         // builtin -> struct constructor -> enum variant constructor ->
@@ -1708,7 +1726,7 @@ impl TypeCk {
                     span: call_span,
                 });
             }
-            return self.check_builtin_call(callee, builtin, args, env, borrows);
+            return self.check_builtin_call(callee, builtin, args, env, borrows, result_tokens);
         }
 
         // Struct constructor
@@ -1842,6 +1860,7 @@ impl TypeCk {
         args: &mut [Expr],
         env: &mut Env,
         borrows: &mut BorrowCtx,
+        result_tokens: &mut Vec<BorrowTokenId>,
     ) -> Result<Type, TypeError> {
         match builtin.operands {
             Operands::Numeric => self.check_numeric_args(callee, args, env, borrows),
@@ -1969,8 +1988,16 @@ impl TypeCk {
             }
             Operands::VecPush => {
                 let a_span = args[0].span;
-                // Mutate in place: borrow the local Vec (Ref mode).
-                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                // Place receivers are mutated in place (Ref); rvalue
+                // receivers are owned temporaries (Move), matching codegen's
+                // `emit_place_arg` load-and-drop behavior.
+                let receiver_root = root_local_name(&args[0]).map(str::to_string);
+                let receiver_mode = if receiver_root.is_some() {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let at = self.check_expr(&mut args[0], env, borrows, receiver_mode)?;
                 let Type::Vec { elem } = at else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
@@ -1979,14 +2006,27 @@ impl TypeCk {
                     });
                 };
                 reject_mutate_while_borrowed(&args[0], borrows, a_span)?;
+                // Codegen loads the receiver pointer before evaluating the
+                // value argument; hold a shared borrow on the root local so
+                // the value cannot mutate, move, or shadow the receiver.
+                let guard = receiver_root.map(|root| borrows.fresh_token(root));
                 let v_span = args[1].span;
-                let vt = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
+                let vt_res = self.check_expr(&mut args[1], env, borrows, UseMode::Move);
+                if let Some(id) = guard {
+                    borrows.release(id);
+                }
+                let vt = vt_res?;
                 expect(&elem, &vt, v_span)?;
                 Ok(Type::Unit)
             }
             Operands::VecPop => {
                 let a_span = args[0].span;
-                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                let receiver_mode = if is_place_expr(&args[0]) {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let at = self.check_expr(&mut args[0], env, borrows, receiver_mode)?;
                 let Type::Vec { elem } = at else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
@@ -1999,7 +2039,13 @@ impl TypeCk {
             }
             Operands::VecGet => {
                 let a_span = args[0].span;
-                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                let receiver_root = root_local_name(&args[0]).map(str::to_string);
+                let receiver_mode = if receiver_root.is_some() {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let at = self.check_expr(&mut args[0], env, borrows, receiver_mode)?;
                 let Type::Vec { elem } = at else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
@@ -2010,14 +2056,27 @@ impl TypeCk {
                 if is_move_type(&elem) {
                     return Err(TypeError::VecGetMoveElem((*elem).clone(), a_span));
                 }
+                // Codegen loads the receiver pointer before evaluating the
+                // index; guard the root local against mutation/move/shadow
+                // while the index is checked.
+                let guard = receiver_root.map(|root| borrows.fresh_token(root));
                 let i_span = args[1].span;
-                let it = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
+                let it_res = self.check_expr(&mut args[1], env, borrows, UseMode::Move);
+                if let Some(id) = guard {
+                    borrows.release(id);
+                }
+                let it = it_res?;
                 expect(&Type::I32, &it, i_span)?;
                 Ok(*elem)
             }
             Operands::VecGetRef => {
                 let a_span = args[0].span;
-                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                let receiver_mode = if is_place_expr(&args[0]) {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let at = self.check_expr(&mut args[0], env, borrows, receiver_mode)?;
                 let Type::Vec { elem } = at else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
@@ -2025,24 +2084,51 @@ impl TypeCk {
                         span: a_span,
                     });
                 };
-                if !matches!(args[0].kind, ExprKind::Var(_)) {
+                let ExprKind::Var(name) = &args[0].kind else {
                     return Err(TypeError::VecGetRefTemporary(a_span));
-                }
+                };
+                let source = name.clone();
+                // Establish the borrow token before checking the index:
+                // codegen loads the Vec pointer before evaluating the index,
+                // so mutating/moving/shadowing the source there would
+                // invalidate the pointer. The token is the result's borrow.
+                let token = borrows.fresh_token(source);
                 let i_span = args[1].span;
-                let it = self.check_expr(&mut args[1], env, borrows, UseMode::Move)?;
-                expect(&Type::I32, &it, i_span)?;
+                let it_res = self.check_expr(&mut args[1], env, borrows, UseMode::Move);
+                let it = match it_res {
+                    Ok(it) => it,
+                    Err(err) => {
+                        borrows.release(token);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = expect(&Type::I32, &it, i_span) {
+                    borrows.release(token);
+                    return Err(err);
+                }
                 match *elem {
-                    elem @ Type::Named(_) => Ok(Type::Ref(Box::new(elem))),
-                    other => Err(TypeError::BadOperand {
-                        op: callee.to_string(),
-                        ty: other,
-                        span: a_span,
-                    }),
+                    elem @ Type::Named(_) => {
+                        result_tokens.push(token);
+                        Ok(Type::Ref(Box::new(elem)))
+                    }
+                    other => {
+                        borrows.release(token);
+                        Err(TypeError::BadOperand {
+                            op: callee.to_string(),
+                            ty: other,
+                            span: a_span,
+                        })
+                    }
                 }
             }
             Operands::VecLen => {
                 let a_span = args[0].span;
-                let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
+                let receiver_mode = if is_place_expr(&args[0]) {
+                    UseMode::Ref
+                } else {
+                    UseMode::Move
+                };
+                let at = self.check_expr(&mut args[0], env, borrows, receiver_mode)?;
                 if !matches!(at, Type::Vec { .. }) {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
@@ -2118,16 +2204,21 @@ impl TypeCk {
             }
             Operands::Borrow => {
                 let s = args[0].span;
-                let ExprKind::Var(_) = &args[0].kind else {
+                let ExprKind::Var(name) = &args[0].kind else {
                     return Err(TypeError::BadOperand {
                         op: callee.to_string(),
                         ty: Type::Unit,
                         span: s,
                     });
                 };
+                let source = name.clone();
                 let at = self.check_expr(&mut args[0], env, borrows, UseMode::Ref)?;
                 match at {
-                    Type::Named(_) => Ok(Type::Ref(Box::new(at))),
+                    Type::Named(_) => {
+                        let token = borrows.fresh_token(source);
+                        result_tokens.push(token);
+                        Ok(Type::Ref(Box::new(at)))
+                    }
                     other => Err(TypeError::BadOperand {
                         op: callee.to_string(),
                         ty: other,
@@ -2496,6 +2587,12 @@ fn root_local_name(place: &Expr) -> Option<&str> {
         ExprKind::Field { base, .. } => root_local_name(base),
         _ => None,
     }
+}
+
+/// True when `expr` is a place expression codegen can address directly (a
+/// local `Var` or a `Field` chain rooted at one).
+fn is_place_expr(expr: &Expr) -> bool {
+    root_local_name(expr).is_some()
 }
 
 /// Reject mutating a Vec (push/pop can reallocate or shrink) while its root
@@ -4783,5 +4880,501 @@ mod tests {
     (probe (borrow h) 3)))
 "#;
         assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn vec_rvalue_receivers_use_move_semantics() {
+        let if_receiver = r#"
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32), v2: (Vec i32) (vec i32)]
+    (do (vpush! v1 10) (vpush! v2 20)
+      (let [n: i32 (vlen (if true v1 v2))]
+        (do (vpush! v1 30) (+ n (vlen v1)))))))
+"#;
+        match check_src(if_receiver).expect_err("if receiver moves branches") {
+            TypeError::UseAfterMove(name, span) => {
+                assert_eq!(name, "v1");
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected UseAfterMove, got {other:?}"),
+        }
+
+        let cases = [
+            (
+                "match",
+                r#"
+(enum Choice A B)
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (let [n: i32 (vlen (match (A) (A v) (B v)))]
+      (vlen v))))
+"#,
+            ),
+            (
+                "do",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (let [n: i32 (vlen (do 1 v))]
+      (vlen v))))
+"#,
+            ),
+            (
+                "let",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (let [n: i32 (vlen (let [w: (Vec i32) (vec i32)] v))]
+      (vlen v))))
+"#,
+            ),
+            (
+                "vget-if",
+                r#"
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32), v2: (Vec i32) (vec i32)]
+    (let [x: i32 (vget (if true v1 v2) 0)]
+      (vlen v1))))
+"#,
+            ),
+            (
+                "vpush-if",
+                r#"
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32), v2: (Vec i32) (vec i32)]
+    (do
+      (vpush! (if true v1 v2) 1)
+      (vlen v1))))
+"#,
+            ),
+            (
+                "vpop-if",
+                r#"
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32), v2: (Vec i32) (vec i32)]
+    (let [x: i32 (vpop! (if true v1 v2))]
+      (vlen v2))))
+"#,
+            ),
+        ];
+        for (label, src) in cases {
+            match check_src(src).expect_err(label) {
+                TypeError::UseAfterMove(_, span) => assert!(span.end > span.start, "{label}"),
+                other => panic!("{label}: expected UseAfterMove, got {other:?}"),
+            }
+        }
+
+        let ok_cases = [
+            r#"
+(defn main [] -> i32
+  (let [v1: (Vec i32) (vec i32), v2: (Vec i32) (vec i32)]
+    (do (vpush! v1 10) (vpush! v2 20)
+      (vlen (if true v1 v2)))))
+"#,
+            r#"
+(enum Choice A B)
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vlen (match (A) (A v) (B v)))))
+"#,
+            r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vlen (do 1 v))))
+"#,
+        ];
+        for src in ok_cases {
+            assert!(check_src(src).is_ok(), "src should typecheck: {src}");
+        }
+    }
+
+    #[test]
+    fn field_rvalue_base_uses_move_semantics() {
+        let cases = [
+            (
+                "scalar-if",
+                r#"
+(struct H [x: i32])
+(defn main [] -> i32
+  (let [p1: H (H 10), p2: H (H 20)]
+    (let [v: i32 (field (if true p1 p2) x)]
+      (+ v (field p1 x)))))
+"#,
+            ),
+            (
+                "box-if",
+                r#"
+(struct H [x: i32, b: (Box i32)])
+(defn main [] -> i32
+  (let [p1: H (H 10 (box 20)), p2: H (H 30 (box 40))]
+    (let [v: i32 (field (if true p1 p2) x)]
+      (+ v (unbox (field p1 b))))))
+"#,
+            ),
+            (
+                "vec-if",
+                r#"
+(struct H [v: (Vec i32)])
+(defn main [] -> i32
+  (let [h1: H (H (vec i32)), h2: H (H (vec i32))]
+    (let [n: i32 (vlen (field (if true h1 h2) v))]
+      (vlen (field h1 v)))))
+"#,
+            ),
+            (
+                "let-base",
+                r#"
+(struct H [x: i32])
+(defn main [] -> i32
+  (let [p: H (H 10)]
+    (let [v: i32 (field (let [q: H p] q) x)]
+      (+ v (field p x)))))
+"#,
+            ),
+            (
+                "do-base",
+                r#"
+(struct H [x: i32])
+(defn main [] -> i32
+  (let [p: H (H 10)]
+    (let [v: i32 (field (do 1 p) x)]
+      (+ v (field p x)))))
+"#,
+            ),
+            (
+                "match-base",
+                r#"
+(enum Pick A B)
+(struct H [x: i32])
+(defn main [] -> i32
+  (let [p: H (H 10)]
+    (let [v: i32 (field (match (A) (A p) (B p)) x)]
+      (+ v (field p x)))))
+"#,
+            ),
+        ];
+        for (label, src) in cases {
+            match check_src(src).expect_err(label) {
+                TypeError::UseAfterMove(name, span) => {
+                    assert!(
+                        name == "p1" || name == "p" || name == "h1",
+                        "{label}: {name}"
+                    );
+                    assert!(span.end > span.start, "{label}");
+                }
+                other => panic!("{label}: expected UseAfterMove, got {other:?}"),
+            }
+        }
+
+        let ok_cases = [
+            r#"
+(struct H [x: i32, b: (Box i32)])
+(defn main [] -> i32
+  (let [p1: H (H 10 (box 20)), p2: H (H 30 (box 40))]
+    (field (if true p1 p2) x)))
+"#,
+            r#"
+(struct H [x: i32])
+(defn main [] -> i32
+  (let [p: H (H 10)]
+    (+ (field p x) (field (borrow p) x))))
+"#,
+            r#"
+(struct H [x: i32])
+(defn main [] -> i32
+  (let [p: H (H 10)
+        r: (Ref H) (borrow p)]
+    (field r x)))
+"#,
+        ];
+        for src in ok_cases {
+            assert!(check_src(src).is_ok(), "src should typecheck: {src}");
+        }
+    }
+
+    #[test]
+    fn vec_receiver_guard_rejects_later_arg_side_effects() {
+        fn expect_borrow_error(label: &str, src: &str, want: &str, local: &str) {
+            let err = check_src(src).expect_err(label);
+            let (kind, name, span) = match err {
+                TypeError::AssignWhileBorrowed(name, span) => ("assign", name, span),
+                TypeError::MoveWhileBorrowed(name, span) => ("move", name, span),
+                TypeError::BorrowShadowed(name, span) => ("shadow", name, span),
+                TypeError::MutateWhileBorrowed(name, span) => ("mutate", name, span),
+                other => panic!("{label}: unexpected error {other:?}"),
+            };
+            assert_eq!(kind, want, "{label}");
+            assert_eq!(name, local, "{label}");
+            assert!(span.end > span.start, "{label}: empty span");
+        }
+
+        let cases = [
+            (
+                "vget-ref index assign",
+                "assign",
+                "v",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do (vget-ref v (do (set! v (vec Point)) 0)) 0)))
+"#,
+            ),
+            (
+                "vget-ref index move",
+                "move",
+                "v",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do (vget-ref v (let [w: (Vec Point) v] 0)) 0)))
+"#,
+            ),
+            (
+                "vget-ref index shadow",
+                "shadow",
+                "v",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do (vget-ref v (let [v: (Vec Point) (vec Point)] 0)) 0)))
+"#,
+            ),
+            (
+                "vget-ref index nested push",
+                "mutate",
+                "v",
+                r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do (vget-ref v (do (vpush! v (Point 1 2)) 0)) 0)))
+"#,
+            ),
+            (
+                "vpush value assign",
+                "assign",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do (vpush! v (do (set! v (vec i32)) 5)) 0)))
+"#,
+            ),
+            (
+                "vpush value move",
+                "move",
+                "v",
+                r#"
+(defn take [v: (Vec i32)] -> i32 (vlen v))
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do (vpush! v (take v)) 0)))
+"#,
+            ),
+            (
+                "vpush value shadow",
+                "shadow",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do (vpush! v (let [v: (Vec i32) (vec i32)] 5)) 0)))
+"#,
+            ),
+            (
+                "vpush value nested push",
+                "mutate",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do (vpush! v (do (vpush! v 1) 5)) 0)))
+"#,
+            ),
+            (
+                "vpush value nested pop",
+                "mutate",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do (vpush! v (vpop! v)) 0)))
+"#,
+            ),
+            (
+                "vget index assign",
+                "assign",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget v (do (set! v (vec i32)) 0))))
+"#,
+            ),
+            (
+                "vget index move",
+                "move",
+                "v",
+                r#"
+(defn take [v: (Vec i32)] -> i32 (vlen v))
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget v (take v))))
+"#,
+            ),
+            (
+                "vget index shadow",
+                "shadow",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget v (let [v: (Vec i32) (vec i32)] 0))))
+"#,
+            ),
+            (
+                "vget index nested push",
+                "mutate",
+                "v",
+                r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (vget v (do (vpush! v 1) 0))))
+"#,
+            ),
+            (
+                "field receiver assign root",
+                "assign",
+                "h",
+                r#"
+(struct H [v: (Vec i32), n: i32])
+(defn main [] -> i32
+  (let [h: H (H (vec i32) 1)]
+    (do (vpush! (field h v) (do (set! h (H (vec i32) 2)) 5)) 0)))
+"#,
+            ),
+            (
+                "field receiver move root",
+                "move",
+                "h",
+                r#"
+(struct H [v: (Vec i32)])
+(defn main [] -> i32
+  (let [h: H (H (vec i32))]
+    (do (vpush! (field h v) (let [x: H h] 5)) 0)))
+"#,
+            ),
+            (
+                "field receiver shadow root",
+                "shadow",
+                "h",
+                r#"
+(struct H [v: (Vec i32)])
+(defn main [] -> i32
+  (let [h: H (H (vec i32))]
+    (do (vpush! (field h v) (let [h: H (H (vec i32))] 5)) 0)))
+"#,
+            ),
+            (
+                "field receiver nested push",
+                "mutate",
+                "h",
+                r#"
+(struct H [v: (Vec i32)])
+(defn main [] -> i32
+  (let [h: H (H (vec i32))]
+    (do (vpush! (field h v) (do (vpush! (field h v) 1) 5)) 0)))
+"#,
+            ),
+        ];
+        for (label, want, local, src) in cases {
+            expect_borrow_error(label, src, want, local);
+        }
+
+        let ok_cases = [
+            r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 1 2))
+      (vpush! v (Point (field (vget-ref v 0) x) 3))
+      (let [r: (Ref Point) (vget-ref v 1)]
+        (+ (field r x) (field r y))))))
+"#,
+            r#"
+(struct Point [x: i32])
+(defn main [] -> i32
+  (let [v: (Vec Point) (vec Point)]
+    (do
+      (vpush! v (Point 0))
+      (field (vget-ref v (field (vget-ref v 0) x)) x))))
+"#,
+            r#"
+(struct H [v: (Vec i32), n: i32])
+(defn main [] -> i32
+  (let [h: H (H (vec i32) 4)]
+    (do
+      (vpush! (field h v) (do (vlen (field h v)) 7))
+      (+ (field h n) (vlen (field h v))))))
+"#,
+            r#"
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v 1)
+      (vget v (do (vlen v) 0)))))
+"#,
+        ];
+        for src in ok_cases {
+            assert!(check_src(src).is_ok(), "src should typecheck: {src}");
+        }
+    }
+
+    #[test]
+    fn mangling_is_injective_and_deterministic() {
+        let i32_ty = Type::I32;
+        let vec_i32 = Type::Vec {
+            elem: Box::new(Type::I32),
+        };
+        let named_vec = Type::Named("_Vec_i32_".into());
+
+        let mono = mangle_mono("foo-bar", std::slice::from_ref(&i32_ty));
+        assert_eq!(mono, mangle_mono("foo-bar", std::slice::from_ref(&i32_ty)));
+        assert!(mono.starts_with("__risp_mono_"));
+        assert!(mono.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+
+        assert_ne!(
+            mangle_mono("foo-bar", std::slice::from_ref(&i32_ty)),
+            mangle_mono("foo_bar", std::slice::from_ref(&i32_ty))
+        );
+        assert_ne!(
+            mangle_mono("a-b/f", std::slice::from_ref(&i32_ty)),
+            mangle_mono("a_b/f", std::slice::from_ref(&i32_ty))
+        );
+        assert_ne!(
+            mangle_mono("f", &[Type::Named("A-B".into())]),
+            mangle_mono("f", &[Type::Named("A_B".into())])
+        );
+        assert_ne!(
+            mangle_mono("f", std::slice::from_ref(&vec_i32)),
+            mangle_mono("f", std::slice::from_ref(&named_vec))
+        );
+        assert_ne!(
+            mangle_mono("f", &[i32_ty.clone(), i32_ty.clone()]),
+            mangle_mono("f", std::slice::from_ref(&i32_ty))
+        );
+
+        let method = mangle_method("Get", &vec_i32, "get");
+        assert_eq!(method, mangle_method("Get", &vec_i32, "get"));
+        assert!(method.starts_with("__risp_method_"));
+        assert_ne!(method, mangle_method("Get", &named_vec, "get"));
+        assert_ne!(
+            mangle_method("T", &vec_i32, "m"),
+            mangle_method("T", &vec_i32, "m_")
+        );
     }
 }

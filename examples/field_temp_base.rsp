@@ -1,0 +1,13 @@
+; Field on an rvalue struct base consumes the temporary; use it once.
+;;! stdout: ok: field-temp-base
+;;! exit: 0
+
+(struct H [x: i32, b: (Box i32)])
+
+(defn main [] -> i32
+  (let [p1: H (H 10 (box 20))
+        p2: H (H 30 (box 40))]
+    (let [v: i32 (field (if true p1 p2) x)]
+      (if (= v 10)
+        (do (println "ok: field-temp-base") 0)
+        (do (println "FAIL: field-temp-base") 1)))))

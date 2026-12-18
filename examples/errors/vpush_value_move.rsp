@@ -1,0 +1,11 @@
+; Moving the Vec receiver inside the value argument is rejected.
+;;! error_at: 10:23
+;;! error_contains: cannot move "v" while it is borrowed
+
+(defn take [v: (Vec i32)] -> i32 (vlen v))
+
+(defn main [] -> i32
+  (let [v: (Vec i32) (vec i32)]
+    (do
+      (vpush! v (take v))
+      0)))

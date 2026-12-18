@@ -380,6 +380,70 @@ fn reexport_through_facades_builds_and_runs() {
 }
 
 #[test]
+fn sequential_let_reexport_alias_is_not_rewritten_in_initializer() {
+    let tmp = TempDir::new("sequential-let-reexport");
+    tmp.write("lib.rsp", "(module lib)\n(def bar: i32 100)\n");
+    let entry = tmp.write(
+        "main.rsp",
+        r#"
+        (reexport lib/bar as bar)
+        (defn main [] -> i32
+          (do
+            (println (let [bar: i32 1, y: i32 bar] (+ y bar)))
+            (println (let [bar: i32 1, bar: i32 (+ bar 1)] bar))
+            (println (let [bar: i32 1]
+                       (let [bar: i32 (+ bar 1), y: i32 bar]
+                         (+ y bar))))
+            0))
+        "#,
+    );
+
+    let out = build(&tmp, &entry);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "2\n2\n4");
+}
+
+#[test]
+fn module_and_generic_mangling_does_not_collide() {
+    let tmp = TempDir::new("mangling");
+    tmp.write(
+        "a-b.rsp",
+        "(module a-b)\n(defn foo-bar [T] [x: T] -> T (+ x 1))\n",
+    );
+    tmp.write(
+        "a_b.rsp",
+        "(module a_b)\n(defn foo_bar [T] [x: T] -> T (+ x 2))\n",
+    );
+    let entry = tmp.write(
+        "main.rsp",
+        r#"
+        (import a-b)
+        (import a_b)
+        (defn main [] -> i32
+          (do
+            (println (+ (a-b/foo-bar 10) (a_b/foo_bar 20)))
+            0))
+        "#,
+    );
+
+    let out = build(&tmp, &entry);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = run_built(&tmp);
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "33");
+}
+
+#[test]
 fn reexport_error_diagnostics_point_at_source() {
     let tmp = TempDir::new("reexport-errors");
     tmp.write("lib.rsp", "(module lib)\n(defn add [] -> i32 1)\n");
