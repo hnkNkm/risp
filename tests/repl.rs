@@ -288,6 +288,31 @@ fn repl_piped_runtime_ops() {
 }
 
 #[test]
+fn repl_to_str_uses_jit_runtime_mapping() {
+    let out = run_repl(
+        &[],
+        None,
+        "(println (str-concat \"x=\" (to-str 123456.789)))\n(to-str 42)\n:quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("error"), "unexpected stderr:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.ends_with("x=123456.789")),
+        "missing to-str float output in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.ends_with("42")),
+        "missing to-str int output in stdout:\n{stdout}"
+    );
+}
+
+#[test]
 fn repl_vpop_uses_jit_runtime_mapping() {
     let out = run_repl(
         &[],

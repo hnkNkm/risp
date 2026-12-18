@@ -1922,6 +1922,20 @@ impl TypeCk {
                     }),
                 }
             }
+            Operands::ToStr => {
+                let s = args[0].span;
+                let t = self.check_expr(&mut args[0], env, borrows, UseMode::Move)?;
+                match t {
+                    Type::Str | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool => {
+                        Ok(Type::Str)
+                    }
+                    other => Err(TypeError::BadOperand {
+                        op: callee.to_string(),
+                        ty: other,
+                        span: s,
+                    }),
+                }
+            }
             Operands::StrConcat => {
                 for a in args.iter_mut() {
                     let s = a.span;
@@ -2702,6 +2716,85 @@ mod tests {
     fn check_src(src: &str) -> Result<(), TypeError> {
         let mut prog = parser::parse(src).expect("parse");
         TypeCk::new().check(&mut prog)
+    }
+
+    #[test]
+    fn to_str_accepts_printable_types_and_rejects_others() {
+        let ok = r#"
+(defn main [] -> i32
+  (let [a: str (to-str 1)
+        b: str (to-str 5000000000i64)
+        c: str (to-str 1.5)
+        d: str (to-str 1.5f32)
+        e: str (to-str true)
+        f: str (to-str "s")]
+    0))
+"#;
+        assert!(
+            check_src(ok).is_ok(),
+            "to-str should accept printable types"
+        );
+
+        let wrong_binding = r#"(defn main [] -> i32 (let [s: i32 (to-str 1)] 0))"#;
+        match check_src(wrong_binding).expect_err("to-str result is str") {
+            TypeError::Mismatch {
+                expected,
+                found,
+                span,
+            } => {
+                assert_eq!(expected, Type::I32);
+                assert_eq!(found, Type::Str);
+                assert!(span.end > span.start);
+            }
+            other => panic!("expected Mismatch, got {other:?}"),
+        }
+
+        for (label, src, displayed) in [
+            (
+                "named",
+                r#"
+(struct Point [x: i32, y: i32])
+(defn main [] -> i32 (println (to-str (Point 1 2))))
+"#,
+                "Point",
+            ),
+            (
+                "array",
+                r#"(defn main [] -> i32 (println (to-str (array i32 1 2))))"#,
+                "(Array i32 2)",
+            ),
+        ] {
+            match check_src(src).expect_err(label) {
+                TypeError::BadOperand { op, ty, span } => {
+                    assert_eq!(op, "to-str", "{label}");
+                    assert_eq!(ty.to_string(), displayed, "{label}");
+                    assert!(span.end > span.start, "{label}: empty error span");
+                }
+                other => panic!("{label}: expected BadOperand, got {other:?}"),
+            }
+        }
+
+        let generic_ok = r#"
+(defn f [T] [x: T] -> str (to-str x))
+(defn main [] -> i32 (let [s: str (f 42)] (str-len s)))
+"#;
+        assert!(
+            check_src(generic_ok).is_ok(),
+            "generic to-str should instantiate with a printable type"
+        );
+
+        let generic_bad = r#"
+(struct Point [x: i32, y: i32])
+(defn f [T] [x: T] -> str (to-str x))
+(defn main [] -> i32 (let [s: str (f (Point 1 2))] (str-len s)))
+"#;
+        assert!(
+            matches!(
+                check_src(generic_bad).expect_err("generic to-str on Point"),
+                TypeError::BadOperand { ref op, .. } if op == "to-str"
+            ),
+            "generic to-str should reject Point at instantiation"
+        );
     }
 
     #[test]

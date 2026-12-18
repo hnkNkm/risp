@@ -1,5 +1,6 @@
 #include "risp_rt.h"
 
+#include <float.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,6 +84,65 @@ int risp_str_eq(RispString *a, RispString *b) {
 
 const char *risp_str_cstr(RispString *s) {
     return s ? s->data : "";
+}
+
+RispString *risp_i32_to_str(int32_t v) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d", (int)v);
+    return risp_str_from_cstr(buf);
+}
+
+RispString *risp_i64_to_str(int64_t v) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%lld", (long long)v);
+    return risp_str_from_cstr(buf);
+}
+
+/* Shortest `%g` representation that round-trips to the same binary value. */
+RispString *risp_f64_to_str(double x) {
+    if (x != x) {
+        return risp_str_from_cstr("nan");
+    }
+    if (x > DBL_MAX) {
+        return risp_str_from_cstr("inf");
+    }
+    if (x < -DBL_MAX) {
+        return risp_str_from_cstr("-inf");
+    }
+    char buf[64];
+    for (int p = 1; p <= 17; p++) {
+        snprintf(buf, sizeof(buf), "%.*g", p, x);
+        char *end = NULL;
+        double v = strtod(buf, &end);
+        if (end && *end == '\0' && v == x) {
+            return risp_str_from_cstr(buf);
+        }
+    }
+    snprintf(buf, sizeof(buf), "%.17g", x);
+    return risp_str_from_cstr(buf);
+}
+
+RispString *risp_f32_to_str(float x) {
+    if (x != x) {
+        return risp_str_from_cstr("nan");
+    }
+    if (x > FLT_MAX) {
+        return risp_str_from_cstr("inf");
+    }
+    if (x < -FLT_MAX) {
+        return risp_str_from_cstr("-inf");
+    }
+    char buf[64];
+    for (int p = 1; p <= 9; p++) {
+        snprintf(buf, sizeof(buf), "%.*g", p, (double)x);
+        char *end = NULL;
+        float v = strtof(buf, &end);
+        if (end && *end == '\0' && v == x) {
+            return risp_str_from_cstr(buf);
+        }
+    }
+    snprintf(buf, sizeof(buf), "%.9g", (double)x);
+    return risp_str_from_cstr(buf);
 }
 
 void risp_array_bounds_fail(int idx, int len) {

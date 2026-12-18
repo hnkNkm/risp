@@ -48,6 +48,9 @@ pub enum Operands {
     /// One printable operand (`i32`, `i64`, `f32`, `f64`, `bool`, `str`);
     /// result is `unit`.
     Print,
+    /// One printable operand (`i32`, `i64`, `f32`, `f64`, `bool`, `str`);
+    /// result is an owned `str`.
+    ToStr,
     /// Two `str` operands; result is `str`.
     StrConcat,
     /// One `str` operand; result is `i32`.
@@ -103,6 +106,7 @@ pub enum Lowering {
     Print,
     /// Like `Print`, but appends a newline.
     Println,
+    ToStr,
     StrConcat,
     StrLen,
     ArrayGet,
@@ -226,6 +230,12 @@ pub const BUILTINS: &[Builtin] = &[
         arity: Arity::Exact(1),
         operands: Operands::Print,
         lowering: Lowering::Println,
+    },
+    Builtin {
+        name: "to-str",
+        arity: Arity::Exact(1),
+        operands: Operands::ToStr,
+        lowering: Lowering::ToStr,
     },
     Builtin {
         name: "str-concat",
@@ -379,6 +389,9 @@ mod tests {
         assert_eq!(lookup("+").unwrap().name, "+");
         assert_eq!(lookup("println").unwrap().arity, Arity::Exact(1));
         assert_eq!(lookup("aget").unwrap().operands, Operands::ArrayGet);
+        assert_eq!(lookup("to-str").unwrap().operands, Operands::ToStr);
+        assert_eq!(lookup("to-str").unwrap().lowering, Lowering::ToStr);
+        assert_eq!(lookup("to-str").unwrap().arity, Arity::Exact(1));
         assert!(lookup("vpush!").is_some());
         assert!(lookup("vpop!").is_some());
         assert!(lookup("vget-ref").is_some());

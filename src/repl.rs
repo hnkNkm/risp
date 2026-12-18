@@ -43,6 +43,10 @@ unsafe extern "C" {
     fn risp_f64_to_i64(x: f64) -> i64;
     fn risp_f32_to_i32(x: f32) -> i32;
     fn risp_f32_to_i64(x: f32) -> i64;
+    fn risp_i32_to_str(v: i32) -> *mut c_void;
+    fn risp_i64_to_str(v: i64) -> *mut c_void;
+    fn risp_f32_to_str(v: f32) -> *mut c_void;
+    fn risp_f64_to_str(v: f64) -> *mut c_void;
     fn fmod(x: f64, y: f64) -> f64;
     fn fmodf(x: f32, y: f32) -> f32;
 
@@ -750,6 +754,10 @@ fn map_runtime_symbols<'ctx>(ee: &ExecutionEngine<'ctx>, module: &Module<'ctx>) 
     map("risp_f64_to_i64", risp_f64_to_i64 as *const () as usize);
     map("risp_f32_to_i32", risp_f32_to_i32 as *const () as usize);
     map("risp_f32_to_i64", risp_f32_to_i64 as *const () as usize);
+    map("risp_i32_to_str", risp_i32_to_str as *const () as usize);
+    map("risp_i64_to_str", risp_i64_to_str as *const () as usize);
+    map("risp_f32_to_str", risp_f32_to_str as *const () as usize);
+    map("risp_f64_to_str", risp_f64_to_str as *const () as usize);
     map("fmod", fmod as *const () as usize);
     map("fmodf", fmodf as *const () as usize);
 

@@ -67,7 +67,7 @@ lint / format: `cargo clippy` / `cargo fmt --check`（既定 rustfmt で整形�
 - 型・名前検証: 予約名（builtin / special form / 型キーワード / `__`・`risp_` 接頭辞）は定義・trait/impl メソッド名で拒否。`unit` は値位置（引数・`let` 束縛・ADT フィールド/ペイロード・ラッパー内側・ジェネリクス型引数・trait impl 対象）で拒否し、戻り値/式結果は可。引数・フィールド・variant の重複を拒否し、struct/enum の前方参照は宣言先行登録の 2 パスで解決。`main` は `[] -> i32` 必須で実際のシグネチャを診断に含める。配列要素型は `Type::is_array_elem_allowed` で検証し、`Box`/`Rc`/`Weak`/`Vec` 内・ADT フィールド/ペイロード・`extern "C"`・`(borrow ...)` 元・`main` 戻り値では拒否する。generic の `(Array T N)` は単相化後の具体型でも配列配置を再検証する（不正要素型は `BadArrayElem`、extern は `BadExternType`）。`Vec` 要素型は `Type::is_vec_elem_allowed` で検証し、generic テンプレートでは型パラメータを含む要素型を拒否、単相化後の引数・戻り値型は `resolve_type` で再検証する
 - enum ペイロード構文: 省略形（バリアント直後のプリミティブ型キーワードまたは `(` で始まる型。例: `Some i32` / `Cons (Box List)`）と明示形 `Variant: Type`（`:` の後ろの型は必須）に対応。省略形では bare 識別子が次の unit variant になるため `(enum E A Point)` は A と Point の 2 つの unit variant。Named 型は直接置けず Box/Rc/Weak で包む必要があり、`A: Point` は型検査で `BadAdtField`、`A: (Box Point)` は前方参照も含めて可
 - ジェネリクス単相化は型引数のネスト深さ 16・インスタンス数 128 が上限。キャッシュキー `(name, type_args)` と `mangle_mono` は決定的
-- `str` は `=`/`!=` の内容比較のみ（`risp_str_eq`）、順序比較は拒否、`\0` エスケープは字句エラー（実行時 NUL 終端のため）。配列アクセスは境界検査、整数の `/`・`mod` はゼロ除算と `INT_MIN / -1` を実行時 abort、float→int キャストは飽和（NaN→0、範囲外 clamp）
+- `str` は `=`/`!=` の内容比較のみ（`risp_str_eq`）、順序比較は拒否、`\0` エスケープは字句エラー（実行時 NUL 終端のため）。配列アクセスは境界検査、整数の `/`・`mod` はゼロ除算と `INT_MIN / -1` を実行時 abort、float→int キャストは飽和（NaN→0、範囲外 clamp）、`to-str` と float 表示は往復可能な最短 `%g` 表現（NaN は `nan`、±inf は `inf`/`-inf`、`-0` 保持）
 
 ### 新機能の配線順
 

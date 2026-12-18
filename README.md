@@ -255,8 +255,8 @@ Clojure風に、関数の仮引数と `let` の束縛は角括弧で囲む。
 | マクロ | `(defmacro name [params] template)`（型検査前に展開。テンプレート導入の `let`/`match` 束縛は衛生化、自由識別子は呼び出し側解決。重複引数・名前衝突・arity・再帰展開深さを検証） |
 | モジュール | `(module name)` / `(import name)` / `(reexport target [as alias])`（`name.rsp` を importer ディレクトリ → エントリのディレクトリ → `-I/--include` の指定順 → `RISP_PATH` の順で検索し最初のヒットを読込。name は `[A-Za-z_][A-Za-z0-9_-]*` の単一セグメントでパス区切りや `.` は不可。定義は `name/` 接頭辞。再エクスポートは `(reexport mod)` / `(reexport mod/item)` / `(reexport mod/item as alias)` の 3 形式で、`目標mod/alias`（エントリ・REPL では bare alias）から canonical な `origmod/item` へのエイリアスを resolve 時に張る。定義は複製せず、参照・型・trait bound・impl の trait/for 型・match variant・マクロテンプレートをローカル束縛による shadow を考慮して書き換える。exports は自モジュールのトップレベルグローバル（Function / GenericFunction / Const / Extern / Struct / Enum 型+variant / Trait / DefMacro）と再エクスポート alias で、推移的な連鎖と未ロードモジュールの暗黙ロードに対応。自身/循環参照・未知 item・既存定義/別再エクスポートとの alias 衝突・予約名の alias・`(reexport mod as alias)` はエラー。REPL でも import/reexport 可） |
 | FFI | `(extern "C" name [params] -> ret)`（プリミティブ / `str`。`str` は C 文字列に変換。配列・ADT は不可） |
-| 文字列 | `str-concat` / `str-len`（`str` は Rc） |
-| I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`） |
+| 文字列 | `str-concat` / `str-len` / `to-str`（`str` は Rc。`to-str` は `i32`/`i64`/`f32`/`f64`/`bool`/`str` を所有 `str` に変換） |
+| I/O | `print` `println`（`str` / 整数 / 浮動小数 / `bool`。浮動小数は往復可能な最短 `%g` 表現） |
 
 `str` の比較は `=` / `!=` のみ内容比較できる。`<` などの順序比較は拒否される。
 
